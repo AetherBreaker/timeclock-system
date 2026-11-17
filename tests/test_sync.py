@@ -491,8 +491,12 @@ async def test_a_removal_reaches_the_database(pg: Pg, rig: Callable[[], Awaitabl
     rows = await admin_execute(pg, "SELECT action::text, finger::text, approved_by, pin_only FROM fingerprint_changes")
     return rows == [("remove", "left_index", ada, False)]
 
+  async def deleted() -> bool:
+    return await db_prints(pg) == []
+
   await eventually(logged, "the change row to reach PostgreSQL")
-  assert await db_prints(pg) == []
+  # A push already past its removals when this one was queued sends the change row first, the delete on the next push.
+  await eventually(deleted, "the print to leave PostgreSQL")
   await eventually(lambda: r.store.pending_removals() == [] and r.store.unsynced_fingerprint_changes() == [], "the queues to clear")
   assert await r.clock.prints_by_finger(ann) == {}
 
