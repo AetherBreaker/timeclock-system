@@ -138,22 +138,22 @@ The subject's first part is a tag, for mail filters: one filter on `[Overtime Ho
 
 > **Subject:** [Overtime Hours Warning] Ann Smith will reach 40 hours this week at about 2:44 PM
 >
-> Ann Smith has 39 hours 30 minutes of paid time this week (Monday, December 1 to Sunday, December 7), as of 2:14 PM.
+> Ann Smith has 39 hours 30 minutes of paid time this week (Monday, November 30 to Sunday, December 6), as of 2:14 PM.
 > If they keep working, they'll reach 40 hours at about 2:44 PM.
 
 **Reached**
 
 > **Subject:** [Overtime Hours Reached] Ann Smith has reached 40 hours this week
 >
-> Ann Smith has reached 40 hours of paid time this week (Monday, December 1 to Sunday, December 7): 40 hours 0 minutes
+> Ann Smith has reached 40 hours of paid time this week (Monday, November 30 to Sunday, December 6): 40 hours 0 minutes
 > as of 2:44 PM. Any more time on the clock this week is over 40 hours.
 
 **Reset**
 
 > **Subject:** [Overtime Hours Reset] Ann Smith is back under 40 hours this week
 >
-> After a change to their punches, Ann Smith now has 38 hours 50 minutes of paid time this week (Monday, December 1 to
-> Sunday, December 7), as of 4:10 PM. The 30-minute warning and the 40-hour email will be sent again if they reach
+> After a change to their punches, Ann Smith now has 38 hours 50 minutes of paid time this week (Monday, November 30 to
+> Sunday, December 6), as of 4:10 PM. The 30-minute warning and the 40-hour email will be sent again if they reach
 > those marks.
 
 The examples assume the default 30-minute lead; "30-minute warning" follows the setting. The reset subject names the
