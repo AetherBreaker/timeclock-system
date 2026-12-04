@@ -173,10 +173,8 @@ checked in mpmath at 300 bits.
     `psql` through `docker exec` on Coolify_Server. Scans are kept 28 days, so each run takes what exists then.
   - **Scope:** every saved scan with an image is extracted. For scores, every scan is matched against a pool of other
     scans, as in the replay; the full matcher feed is recorded for a sample of those pairs.
-  - **Storage** *(owner)*: the export, the recordings and the outputs live in a gitignored folder in the repo for the
-    length of the porting work, but never more than 28 days after export, which matches production's own limit for
-    scan images. If the work runs longer, the main session re-exports and re-records. Everything is deleted when the
-    port is done.
+  - **Storage** *(owner)*: the export, the recordings and the outputs live in a gitignored folder in the repo until
+    the port is done, then everything is deleted. The final "Done when" check still uses a fresh export.
   - The main session runs each export and recording, since subagents may not have production access. Implementers
     compare against what is on disk.
 - **Committed** *(Claude's call)*:
