@@ -173,8 +173,10 @@ checked in mpmath at 300 bits.
     `psql` through `docker exec` on Coolify_Server. Scans are kept 28 days, so each run takes what exists then.
   - **Scope:** every saved scan with an image is extracted. For scores, every scan is matched against a pool of other
     scans, as in the replay; the full matcher feed is recorded for a sample of those pairs.
-  - **Storage:** the export, the recordings and the outputs live in a gitignored folder in the repo. **Open, the
-    owner's call:** how long they may stay there (see the questions at the end).
+  - **Storage** *(owner)*: the export, the recordings and the outputs live in a gitignored folder in the repo for the
+    length of the porting work, but never more than 28 days after export, which matches production's own limit for
+    scan images. If the work runs longer, the main session re-exports and re-records. Everything is deleted when the
+    port is done.
   - The main session runs each export and recording, since subagents may not have production access. Implementers
     compare against what is on disk.
 - **Committed** *(Claude's call)*:
@@ -203,7 +205,15 @@ dependency graph, or moves us to a more reliably maintained dependency.
 
   The 32-bit wrap-arounds and the f32 arithmetic aren't candidates: there is no simpler standard version, only a
   different one.
-- **What counts as "doesn't matter":** open, the owner's call (see the questions at the end).
+- **What counts as "doesn't matter"** *(owner)*:
+  1. **First test: no match result changes.** Compare the exact version with the swapped one across the whole pool. A
+     swap passes outright if no pair crosses the threshold in either direction and no scan's top candidate changes.
+     Small score changes are allowed.
+  2. **Second test, for a swap that changes some results: no loss of accuracy.** On the replay's labelled scans, the
+     first-try accept rate is no lower and wrong-person accepts stay at zero. Labelling and the paired comparison
+     reuse the replay harness, locally.
+  - *(Claude's call)* The threshold is the one the switch-over project picks. Until there is one, use 40, which is
+    SourceAFIS's own recommendation and what the replay used.
 - *(Claude's calls)*:
   - The review runs before the clocks store any template from this library, so no saved template ever needs
     rebuilding.
@@ -237,13 +247,3 @@ stage, which would sit badly with "methods, not code".
   `ValueError` cases above.
 - **Harness scale:** how many scans go into the match pool and how many pairs get a full matcher feed, within a
   reasonable run time. Java scored the replay's full pool in a few minutes.
-
-## Open questions for the owner
-
-1. **What counts as "doesn't matter" for a swap?** Options:
-   - (a) no change to any template or score;
-   - (b) no change to any match result across the pool;
-   - (c) no loss of accuracy on the replay's labelled scans.
-
-   Claude suggests (b) first, then (c) for any swap that changes some results.
-2. **How long may the exported scans and Java recordings stay on this machine?**
