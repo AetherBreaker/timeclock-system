@@ -1,6 +1,6 @@
 # SourceAFIS port — design
 
-Draft, 2026-12-04, awaiting the owner's approval. Points marked *(owner)* are the owner's decisions; "Claude's call" is
+Owner-approved 2026-12-04. Points marked *(owner)* are the owner's decisions; "Claude's call" is
 open to correction.
 
 ## Intent
