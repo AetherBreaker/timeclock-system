@@ -32,6 +32,8 @@ Claude's own calls (which the owner can overturn while reading the design).
 15. **Release order:** the database change ships first and alone (a schema release, then a backend release that only
     bumps the schema). The owner then sets the switches and manager addresses, and only after their go-ahead does the
     release with the emails go out, so the backend starts with the right settings. No business-wide on/off setting.
+16. **The warning's lead is a database setting** (default 30 minutes), not fixed in code.
+17. **The design is approved** (2026-12-04), with every Claude's call in it.
 
 ## Claude's calls
 

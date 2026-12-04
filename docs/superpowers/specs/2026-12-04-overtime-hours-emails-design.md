@@ -58,10 +58,10 @@ only its email channel.
 ### 4.1 The two lines
 
 - **Reached line:** the limit, `weekly_hours_alert` (40.00 today).
-- **Warning line:** the limit less 30 minutes. The 30 minutes is fixed in code *(Claude's call: the owner set the
-  lead; nothing asked for it to be configurable)*.
+- **Warning line:** the limit less `config.settings.overtime_warning_minutes` (owner: a database setting; default 30;
+  the name is Claude's call). Checked above 0 and below the limit.
 
-Both follow the setting: changing it moves both.
+Both follow the settings: changing either moves the lines.
 
 ### 4.2 Recipients
 
@@ -85,9 +85,9 @@ at.
   or past the warning line with the warning not done, send the warning.
 - **Off the clock:** nothing is sent. Someone already past a line (a correction added time while they were out) gets
   the email at their next clock-in that week, by the rule above.
-- An email counts as done only at the line it was done at *(Claude's call)*. A change to the setting mid-week makes an
-  email due again at the new line, without a reset notice: raising 40 to 45 after the reached email sends a new reached
-  email at 45.
+- An email counts as done only at the line it was done at *(Claude's call)*. A change to either setting mid-week makes
+  an email due again at its new line, without a reset notice: raising 40 to 45 after the reached email sends a new
+  reached email at 45.
 - A new week starts with nothing done. A change to an earlier week's punches sends nothing.
 
 ### 4.4 Back under: the reset notice
@@ -156,11 +156,16 @@ The subject's first part is a tag, for mail filters: one filter on `[Overtime Ho
 > Sunday, December 7), as of 4:10 PM. The 30-minute warning and the 40-hour email will be sent again if they reach
 > those marks.
 
-The reset subject names the lowest line reset ("back under 39 hours 30 minutes" when only the warning resets)
+The examples assume the default 30-minute lead; "30-minute warning" follows the setting. The reset subject names the
+lowest line reset ("back under 39 hours 30 minutes" when only the warning resets)
 *(Claude's call)*. Its last sentence names the emails that reset: both as above, or "The 40-hour email will be sent
 again if they reach 40 hours.", or "The 30-minute warning will be sent again if they reach 39 hours 30 minutes."
 
 ## 6. Database (timeclock-schema, one migration)
+
+- **`config.settings`:** `overtime_warning_minutes integer NOT NULL DEFAULT 30`, checked `> 0` and below
+  `weekly_hours_alert` in minutes (§4.1). Its change notifies the channel like any settings change, so the backend
+  re-plans. The clocks ignore it.
 
 - **`employees`:** two columns, `overtime_emails_to_employee` and `overtime_emails_to_managers`, `boolean NOT NULL
   DEFAULT true` *(names: Claude's call)*. `refuse_own_settings` (0016) refuses an editor changing their own, and its
