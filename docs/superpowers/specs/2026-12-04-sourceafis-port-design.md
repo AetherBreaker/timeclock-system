@@ -51,7 +51,8 @@ Anti-goals:
 
 - Any Java source, comment or structure copied into the repo; a licence file.
 - Production scans, templates, scores or punch figures anywhere public: repo, commits, PRs, issues.
-- A port that is "close". Every mismatch is a bug until it is explained and the owner accepts it.
+- A port that is "close". Until exact parity is proven, every mismatch is a bug. Afterwards, the only departures from
+  Java are the deliberate swaps described under "After parity".
 
 ## Approaches *(owner picked 1)*
 
@@ -172,11 +173,48 @@ checked in mpmath at 300 bits.
     `psql` through `docker exec` on Coolify_Server. Scans are kept 28 days, so each run takes what exists then.
   - **Scope:** every saved scan with an image is extracted. For scores, every scan is matched against a pool of other
     scans, as in the replay; the full matcher feed is recorded for a sample of those pairs.
-  - **Storage:** the export, the recordings and the outputs live in a gitignored folder in the repo, and are deleted
-    after each run.
-- **Committed** *(Claude's call)*: the harness code (the Java recorder and its Docker/Maven setup, plus Rust comparison
-  tests that skip when no recording is present) and data-free unit tests, such as the rounding, wrapping and heap rules
-  above. Never committed: scans, recordings, templates, scores.
+  - **Storage:** the export, the recordings and the outputs live in a gitignored folder in the repo. **Open, the
+    owner's call:** how long they may stay there (see the questions at the end).
+  - The main session runs each export and recording, since subagents may not have production access. Implementers
+    compare against what is on disk.
+- **Committed** *(Claude's call)*:
+  - the harness code: the Java recorder and its Docker/Maven setup, and Rust comparison tests that skip when no
+    recording is present;
+  - a regression suite built from *non-production* inputs, which runs with no export and no Docker. It holds:
+    - generated, non-biometric ridge images, with Java's templates, debug feeds and scores for them;
+    - Java's two fixed tables (the sampling plan and the smoothing lines);
+    - `PriorityQueue` tie-order sequences for the heap unit tests.
+
+    This suite guards the "after parity" swaps and any later optimisation.
+- **Never committed:** anything derived from production scans (pixels, recordings, templates, scores).
+
+## After parity: swapping out Java's quirks *(owner)*
+
+Once the whole port matches Java exactly, test each Java-specific rounding and math behaviour to see whether it
+actually matters. Where it doesn't, replace it with a more standard version, provided that simplifies the code or the
+dependency graph, or moves us to a more reliably maintained dependency.
+
+- **Candidates** *(Claude's list)*:
+  - correctly rounded sin, cos and pow, replaced by the `libm` crate (maintained by the Rust project), which would also
+    supply atan2, leaving one maths dependency. Rust's built-in `sin` and the like are *not* candidates: they call the
+    operating system's maths library, so Linux and Windows would build different templates.
+  - Java's tie order in the matcher queue, replaced by Rust's `BinaryHeap`, dropping our own heap;
+  - Java's round-half-up, replaced by Rust's `round`. This gains little.
+
+  The 32-bit wrap-arounds and the f32 arithmetic aren't candidates: there is no simpler standard version, only a
+  different one.
+- **What counts as "doesn't matter":** open, the owner's call (see the questions at the end).
+- *(Claude's calls)*:
+  - The review runs before the clocks store any template from this library, so no saved template ever needs
+    rebuilding.
+  - The exact-parity version is tagged, so we can always return to it.
+  - The results and the swaps that pass go to the owner before any is applied.
+
+## Delivery *(Claude's call)*
+
+Implementers work at **high** effort: like aeth_ext, this is a sensitive library others depend on. Each task is
+"implement this stage from the reference and pass its recorded keys". The plan doesn't restate SourceAFIS stage by
+stage, which would sit badly with "methods, not code".
 
 ## Done when
 
@@ -199,3 +237,13 @@ checked in mpmath at 300 bits.
   `ValueError` cases above.
 - **Harness scale:** how many scans go into the match pool and how many pairs get a full matcher feed, within a
   reasonable run time. Java scored the replay's full pool in a few minutes.
+
+## Open questions for the owner
+
+1. **What counts as "doesn't matter" for a swap?** Options:
+   - (a) no change to any template or score;
+   - (b) no change to any match result across the pool;
+   - (c) no loss of accuracy on the replay's labelled scans.
+
+   Claude suggests (b) first, then (c) for any swap that changes some results.
+2. **How long may the exported scans and Java recordings stay on this machine?**
