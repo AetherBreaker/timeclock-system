@@ -29,9 +29,15 @@ Claude's own calls (which the owner can overturn while reading the design).
 13. **The backend plans the exact moment** (approach A): it works out when the next line comes due, sleeps until then,
     and re-checks on every relevant change. Not a once-a-minute poll.
 14. **Subject tags:** `[Overtime Hours Warning]`, `[Overtime Hours Reached]`, `[Overtime Hours Reset]`.
+15. **Release order:** the database change ships first and alone (a schema release, then a backend release that only
+    bumps the schema). The owner then sets the switches and manager addresses, and only after their go-ahead does the
+    release with the emails go out, so the backend starts with the right settings. No business-wide on/off setting.
 
 ## Claude's calls
 
 - Sent from the existing alerts address (info@) shown as "SFT Timeclock".
 - The hours in every email are the employee's real total when it's sent, so a late email is still accurate.
 - Drafted email bodies (design §5); the owner changed only the subject so far.
+- From the builder check: reset notices go to the recipients at that moment; any drop counts, break-setting changes
+  included; a punch dated ahead gets its own check; an address the server refuses fails that copy only; an address
+  that is both the employee's and a manager's gets one copy.

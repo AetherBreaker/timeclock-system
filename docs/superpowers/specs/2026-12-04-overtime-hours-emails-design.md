@@ -70,8 +70,9 @@ Each email goes, as a separate message per address, to:
 - the employee's `email`, if set and their **employee switch** is on;
 - every address in the **manager list** for the employee's current group, if their **managers switch** is on.
 
-Both switches are on by default and independent. Nobody to send to means nothing is sent, and the alert still counts as
-handled *(Claude's call)*. Recipients are read at send time: switching one on later, adding an email, or adding a
+Both switches are on by default and independent. An address that is both the employee's and on the manager list gets
+one copy *(Claude's call)*. Nobody to send to means nothing is sent, and the alert still counts as handled *(Claude's
+call)*. Recipients are read at send time: switching one on later, adding an email, or adding a
 manager address doesn't send an email that's already been handled *(Claude's call)*. Inactive employees get nothing.
 
 ### 4.3 When the warning and reached emails go out
@@ -91,9 +92,11 @@ at.
 
 ### 4.4 Back under: the reset notice
 
-When a done email's line is above the employee's total (their punches changed: a page correction, a late upload, a
-hand edit), that email is no longer done and the backend sends one **reset notice**, whichever emails reset. It goes at
-once, on or off the clock *(Claude's call: it reports a change just made)*, to the recipients of §4.2.
+When a done email's line is above the employee's total, that email is no longer done and the backend sends one **reset
+notice**, whichever emails reset. Any cause counts: a page correction, a late upload, a hand edit, or a change to
+`paid_break_minutes` or `break_limit_minutes` that lowers the total. It goes at once, on or off the clock *(Claude's
+call: it reports a change just made)*. Its recipients are those of §4.2 at that moment: the same people as the email it
+undoes, unless switches or addresses changed in between *(Claude's call)*.
 
 ### 4.5 Timing
 
@@ -102,8 +105,10 @@ The backend plans the exact moment (the owner's pick, §8):
 - **A check** totals every active employee's week, sends whatever is due (§4.3, §4.4), and records it.
 - **Next check:** for each employee on the clock and not at lunch, `now + (their next line not done − their total)`;
   the earliest of these. Paid time grows at most as fast as the wall clock, so this is never late. Waking early (a break
-  past its allowance, a punch dated ahead) only finds nothing due and plans again. Nobody on the clock: no check until
-  a change arrives.
+  past its allowance) only finds nothing due and plans again. A punch dated ahead of now (a clock's time slightly
+  ahead, the auto clock-out's stamp) also gets a check at its time, since until then it doesn't count: a clock-in dated
+  a second ahead would otherwise leave nobody on the clock and nothing planned. Nobody on the clock and no punch ahead:
+  no check until a change arrives.
 - **Changes trigger a check.** Every punch, correction, employee, group and settings change already notifies the
   `timeclock` channel (0001's `notify_change`). Wait a few seconds after a change and check once, so a burst of
   notifications from one save, or an edit made in steps by hand, is judged once *(Claude's call)*.
@@ -116,6 +121,8 @@ The backend plans the exact moment (the owner's pick, §8):
   just the reached email.
 - Each copy is recorded as it's sent, so a retry after a partial failure sends only the copies that didn't go; nobody
   gets one twice *(Claude's call)*.
+- **An address the mail server refuses outright** fails that copy alone: alert, record it, and don't retry it
+  *(Claude's call)*. Retrying is for outages.
 - **A database error:** alert and retry, as the auto clock-out does. Only bugs escape as fatal.
 
 ## 5. The emails
@@ -191,4 +198,15 @@ call)*. Labels are the builder's.
   sender.
 - The page's labels and layout within §7.
 - Tests, against throwaway databases with a fake mail sender; the owner checks the result on production.
-- Releases: timeclock-schema, then timeclock-backend with release-and-pin, then the submodule bump here.
+- Nothing else about releases: their order is the owner's (§10).
+
+## 10. Release order (owner)
+
+Production must hold the owner's settings before the emails can run, so the database change ships first, alone:
+
+1. **timeclock-schema** release with the migration (§6) and whatever schema code goes with it.
+2. **timeclock-backend** release-and-pin that only bumps its timeclock-schema dependency, so the backend applies the
+   migration to both databases at startup. No job, no page change. Then tell the owner.
+3. **The owner** sets the salaried employees' switches and fills `backend.group_manager_emails` in DBeaver.
+4. **Only after the owner's go-ahead,** the timeclock-backend release with the job and the page switches, then the
+   submodule bump here. The emails start on that deploy, against settings already in place.
