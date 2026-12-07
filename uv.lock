@@ -1707,6 +1707,16 @@ wheels = [
 ]
 
 [[package]]
+name = "timeclock-afis"
+version = "0.2.0"
+source = { registry = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+simple" }
+sdist = { url = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+f/b9e/1e6c85c5a342a/timeclock_afis-0.2.0.tar.gz", hash = "sha256:b9e1e6c85c5a342aae6d55028743ea9403c43ba7aa48b999127bc580cb3fd8fa" }
+wheels = [
+    { url = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+f/305/d68bea74c5147/timeclock_afis-0.2.0-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:305d68bea74c5147fb2b35c9fec9508e954f9028deca267d39be8434dfb2cf72" },
+    { url = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+f/1de/45973ab9f1f74/timeclock_afis-0.2.0-cp314-cp314-win_amd64.whl", hash = "sha256:1de45973ab9f1f74d2c23897392ade2f4af2aeee229bd4b2bec3c75acda85144" },
+]
+
+[[package]]
 name = "timeclock-backend"
 version = "0.28.0"
 source = { editable = "backend" }
@@ -1788,6 +1798,7 @@ dependencies = [
     { name = "psycopg", extra = ["binary"] },
     { name = "pycairo", marker = "sys_platform == 'linux'" },
     { name = "pygobject", marker = "sys_platform == 'linux'" },
+    { name = "timeclock-afis" },
     { name = "timeclock-libfprint", marker = "sys_platform == 'linux'" },
     { name = "timeclock-schema" },
     { name = "uvicorn" },
@@ -1822,8 +1833,9 @@ requires-dist = [
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3.6" },
     { name = "pycairo", marker = "sys_platform == 'linux'", specifier = ">=1.29.2", index = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+simple" },
     { name = "pygobject", marker = "sys_platform == 'linux'", specifier = ">=3.58.1", index = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+simple" },
+    { name = "timeclock-afis", specifier = ">=0.2.0", index = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+simple" },
     { name = "timeclock-libfprint", marker = "sys_platform == 'linux'", specifier = ">=1.94.100.post4", index = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+simple" },
-    { name = "timeclock-schema", specifier = ">=0.16.0", index = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+simple" },
+    { name = "timeclock-schema", specifier = ">=0.23.0", index = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+simple" },
     { name = "uvicorn", specifier = ">=0.54,<0.55" },
     { name = "uvloop", marker = "sys_platform == 'linux'", specifier = ">=0.23" },
 ]

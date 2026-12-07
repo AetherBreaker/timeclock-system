@@ -12,8 +12,9 @@
     "nicegui>=3.18,<4",
     "psycopg[binary]>=3.3.6",
     "pycairo>=1.29.2; sys_platform == 'linux'",                            # direct so its SFTPyPI source applies: uv ignores sources of indirect deps
+    "timeclock-afis>=0.2.0",
     "timeclock-libfprint>=1.94.100.post4; sys_platform == 'linux'",        # patched libfprint, prebuilt by timeclock-extras
-    "timeclock-schema>=0.16.0",
+    "timeclock-schema>=0.23.0",
     "uvicorn>=0.54,<0.55",                                                 # pinned: app.py replaces Server.capture_signals (R21)
     "uvloop>=0.23; sys_platform == 'linux'",
   ]
@@ -223,7 +224,7 @@
     [tool.ruff.lint.isort]
       combine-as-imports = true
       known-first-party  = ["timeclock_system"]
-      known-third-party  = ["aeth_ext", "timeclock_schema"]
+      known-third-party  = ["aeth_ext", "timeclock_afis", "timeclock_schema"]
 
       [tool.ruff.lint.isort.import-heading]
         first-party      = "First party imports"
@@ -280,6 +281,7 @@
 
   [tool.uv.sources]
     aeth-ext            = [{ index = "SFTPyPI" }]
+    timeclock-afis      = [{ index = "SFTPyPI" }]
     timeclock-schema    = [{ index = "SFTPyPI" }]
     # Prebuilt by timeclock-extras.
     timeclock-libfprint = [{ index = "SFTPyPI" }]
