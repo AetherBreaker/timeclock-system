@@ -255,6 +255,7 @@ class Clock:
     self._hours: tuple[BusinessHours, ...] = ()
     self._settings = Settings()
     self._afis_templates: dict[UUID, tuple[Template, ...]] = {}  # deserialized versions, by version id
+    self._afis_unreadable: set[UUID] = set()  # version ids that failed to deserialize, not retried while still stored
     self._alerted_rules: set[tuple[int, datetime]] = set()
     self._change_listeners: list[Callable[[frozenset[ChangeTable]], None]] = []
     self._record_listeners: list[Callable[[Record], None]] = []
@@ -772,18 +773,28 @@ class Clock:
   async def afis_gallery(self, prints: Sequence[GalleryPrint]) -> list[AfisGalleryPrint]:
     """Return the active SourceAFIS version of each of `prints` that has one, in `prints`' order.
 
-    Templates are deserialized once per version; a version no longer stored drops out of the cache.
+    Templates are deserialized once per version; a version no longer stored drops out of the cache. A version that can't be
+    read is logged once and left out (the old matcher still covers that finger): raising would stop every refresh, the path
+    new prints and a matcher flip back to `old` travel.
     """
     versions = {v.fingerprint_id: v for v in await asyncio.to_thread(self._store.afis_prints)}
     live = {v.id for v in versions.values()}
     self._afis_templates = {vid: t for vid, t in self._afis_templates.items() if vid in live}
+    self._afis_unreadable &= live
     gallery: list[AfisGalleryPrint] = []
     for p in prints:
       v = versions.get(p.print_id)
-      if v is None:
+      if v is None or v.id in self._afis_unreadable:
         continue
       if v.id not in self._afis_templates:
-        self._afis_templates[v.id] = tuple(Template.from_bytes(t.get_secret_value()) for t in v.templates)
+        try:
+          self._afis_templates[v.id] = tuple(Template.from_bytes(t.get_secret_value()) for t in v.templates)
+        except KeyboardInterrupt, SystemExit:
+          raise
+        except BaseException:  # pyo3's PanicException is a BaseException
+          logger.exception("SourceAFIS print version %s can't be read; its finger is left to the old matcher", v.id)
+          self._afis_unreadable.add(v.id)
+          continue
       gallery.append(AfisGalleryPrint(p.print_id, p.employee_id, p.finger, self._afis_templates[v.id]))
     return gallery
 
