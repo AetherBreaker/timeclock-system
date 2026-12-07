@@ -10,7 +10,8 @@ employees, whose hours over the limit don't matter, unless they ask for them.
 
 ## What
 
-- On the **Shifts** page (`/`), beside "Only shifts that need attention" *(placement in the row: Claude's call)*:
+- On the **Shifts** page (`/`), in the filter row with Employee, Group and Role *(Claude's call: the attention
+  switch lives in the attention bar, which isn't drawn when nothing needs attention)*:
   - An **Hours** selector with three choices: *All*; *At or past the warning* (paid total at or over
     `weekly_hours_alert` less `overtime_warning_minutes`; people over the limit included); *At or over the limit*
     (at or over `weekly_hours_alert`). The choices' labels show the lines from the settings, e.g. "At or past the
