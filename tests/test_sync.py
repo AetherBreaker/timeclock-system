@@ -746,8 +746,11 @@ async def test_a_new_version_is_mirrored_and_announced_as_a_print_change(pg: Pg,
   changed: list[frozenset[str]] = []
   r.clock.add_change_listener(changed.append)
   vid = await seed_afis(pg, fid)
-  await eventually(lambda: [v.id for v in r.store.afis_prints()] == [vid], "the version to be mirrored")
-  assert frozenset({"fingerprints"}) in changed
+  # notify_changed runs after the store write returns, so wait for both.
+  await eventually(
+    lambda: [v.id for v in r.store.afis_prints()] == [vid] and frozenset({"fingerprints"}) in changed,
+    "the version mirrored and announced",
+  )
 
 
 async def test_an_undone_version_leaves_the_store(pg: Pg, rig: Callable[[], Awaitable[Rig]]) -> None:
