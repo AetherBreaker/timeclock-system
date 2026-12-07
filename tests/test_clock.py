@@ -482,7 +482,7 @@ async def test_registration_survives_a_sourceafis_failure(env: Env, monkeypatch:
   calls.clear()
   monkeypatch.setattr("timeclock_system.clock.Template.from_image", lambda *_a, **_k: (_ for _ in ()).throw(_Panic()))
   g = await env.clock.register_fingerprint(1, b"tmpl2", Finger.RIGHT_THUMB, press_images=images)
-  assert [fp.id for fp, _ in env.store.unsynced_fingerprints()][-1] == g.id
+  assert g.id in {fp.id for fp, _ in env.store.unsynced_fingerprints()}  # ordered by id, so not necessarily last
   assert [x.fingerprint_id for x in env.store.afis_prints()] == [f.id]
 
 
