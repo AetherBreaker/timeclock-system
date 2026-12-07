@@ -294,5 +294,5 @@ async def test_an_unreadable_sourceafis_version_does_not_stop_startup(wired_scan
   await invoke_like_nicegui(startup)
   assert wired_scanner["contexts"] == []
   prints, afis, _, _ = scanner.galleries[-1]
-  assert [p.print_id for p in prints] == [f.id]  # pyright: ignore[reportAttributeAccessIssue]
+  assert [p.print_id for p in prints] == [f.id]
   assert afis == []  # the old matcher covers the finger
