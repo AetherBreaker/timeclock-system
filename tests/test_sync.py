@@ -27,7 +27,16 @@ import pytest
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from pydantic import SecretBytes, SecretStr
-from timeclock_schema.enums import AfisPrintSource, BypassReason, EmployeeRole, Finger, PunchKind, ScanResult
+from timeclock_schema.enums import (
+  AfisPrintSource,
+  BypassReason,
+  EmployeeRole,
+  Finger,
+  FingerprintMatcher,
+  MatcherName,
+  PunchKind,
+  ScanResult,
+)
 from timeclock_schema.migrations import load_migrations
 from timeclock_schema.models import AfisPrint, AfisPrintImage, Employee, Fingerprint, FingerprintBypass, FingerprintScan, Punch
 from timeclock_schema.shifts import EmployeeState
@@ -559,6 +568,63 @@ async def test_pushes_scans_and_deletes_them_here(pg: Pg, rig: Callable[[], Awai
   )
   assert row == ("no_match", "left_index", {str(print_id): 12}, b"probe", b"image", 2, 3, None, pg.role)
   await eventually(lambda: r.store.unsynced_scans() == [], "the local scan to be deleted")
+  assert r.alerts == []
+
+
+async def test_a_pushed_scan_carries_both_matchers(pg: Pg, rig: Callable[[], Awaitable[Rig]]) -> None:
+  r = await rig()
+  best, other = uuid4(), uuid4()
+  scan = FingerprintScan(
+    id=uuid4(),
+    at=datetime.now(UTC),
+    instance_id="1",
+    result=ScanResult.MATCHED,
+    margin=20,
+    old_result=ScanResult.TOO_WEAK,
+    afis_best_fingerprint_id=best,
+    afis_best_employee_id=7,
+    afis_best_finger=Finger.LEFT_INDEX,
+    afis_best_score=52.5,
+    afis_other_fingerprint_id=other,
+    afis_other_employee_id=8,
+    afis_other_finger=Finger.RIGHT_THUMB,
+    afis_other_score=12.25,
+    afis_scores={best: 52.5, other: 12.25},
+    afis_result=ScanResult.MATCHED,
+    afis_ms=37,
+    matcher_setting=FingerprintMatcher.SOURCEAFIS,
+    decided_by=MatcherName.SOURCEAFIS,
+  )
+  r.store.insert_scan(scan, settled=True)
+  r.sync.wake()
+
+  async def pushed() -> bool:
+    return bool(await admin_execute(pg, "SELECT 1 FROM fingerprint_scans WHERE id = %(id)s", {"id": scan.id}))
+
+  await eventually(pushed, "the scan to reach PostgreSQL")
+  [row] = await admin_execute(
+    pg,
+    "SELECT old_result::text, afis_best_fingerprint_id, afis_best_employee_id, afis_best_finger::text, afis_best_score, "
+    "afis_other_fingerprint_id, afis_other_employee_id, afis_other_finger::text, afis_other_score, afis_scores, "
+    "afis_result::text, afis_ms, matcher_setting::text, decided_by::text FROM fingerprint_scans WHERE id = %(id)s",
+    {"id": scan.id},
+  )
+  assert row == (
+    "too_weak",
+    best,
+    7,
+    "left_index",
+    52.5,
+    other,
+    8,
+    "right_thumb",
+    12.25,
+    {str(best): 52.5, str(other): 12.25},
+    "matched",
+    37,
+    "sourceafis",
+    "sourceafis",
+  )
   assert r.alerts == []
 
 

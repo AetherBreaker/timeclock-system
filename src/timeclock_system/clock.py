@@ -25,6 +25,7 @@ from timeclock_schema.enums import (
   EmployeeRole,
   Finger,
   FingerprintChangeAction,
+  FingerprintMatcher,
   PunchKind,
   RuleAction,
   ScanResult,
@@ -48,6 +49,7 @@ from timeclock_schema.shifts import EmployeeState, apply_corrections, build_time
 from timeclock_system.afis import AfisGalleryPrint
 from timeclock_system.hours import applicable_hours
 from timeclock_system.matching import GalleryPrint
+from timeclock_system.store import AFIS_GRACE
 
 if TYPE_CHECKING:
   # Standard library imports
@@ -60,6 +62,7 @@ if TYPE_CHECKING:
   from timeclock_schema.models import PunchCorrection
 
   # First party imports
+  from timeclock_system.afis import AfisAnswer
   from timeclock_system.scanner import ScanReport
   from timeclock_system.store import LocalStore
 
@@ -73,6 +76,24 @@ type Record = Punch | Fingerprint | Employee | FingerprintBypass | FingerprintCh
 _UNKNOWN_EMPLOYEE = "Unknown employee"
 _BLOCK = 10000  # clock n hands out n*10000+1 .. n*10000+9999 (§6.4)
 _PHONE_PUNCTUATION = re.compile(r"[\s().-]")
+
+
+def _afis_fields(afis: AfisAnswer) -> dict[str, object]:
+  # SourceAFIS's `FingerprintScan` fields, for a row stored with its answer and for one the answer reaches later.
+  best, other = afis.best, afis.other
+  return {
+    "afis_best_fingerprint_id": best and best.print_id,
+    "afis_best_employee_id": best and best.employee_id,
+    "afis_best_finger": best and best.finger,
+    "afis_best_score": best and best.score,
+    "afis_other_fingerprint_id": other and other.print_id,
+    "afis_other_employee_id": other and other.employee_id,
+    "afis_other_finger": other and other.finger,
+    "afis_other_score": other and other.score,
+    "afis_scores": dict(afis.scores),
+    "afis_result": afis.result,
+    "afis_ms": afis.ms,
+  }
 
 
 def normalize_phone(raw: str) -> str:
@@ -518,14 +539,17 @@ class Clock:
   async def record_scan(self, scan: ScanReport) -> UUID | None:
     """Store a scan in the log; a matched one stays open until `settle_scan`. Never raises: the log must not stop a punch.
 
+    Under `old` a scan with an image waits for `record_afis` (or `AFIS_GRACE`) before it's pushed.
+
     Returns:
-      The new row's id, or None if it couldn't be stored.
+      The new row's id (`scan.scan_id`), or None if it couldn't be stored.
     """
+    pending = scan.setting is FingerprintMatcher.OLD and scan.afis is None and scan.image is not None
     try:
       best, other = scan.best, scan.other
       image = scan.image if self._settings.save_scan_images else None
       row = FingerprintScan(
-        id=uuid4(),
+        id=scan.scan_id,
         at=self._now(),
         instance_id=self.instance_id,
         result=scan.result,
@@ -544,15 +568,34 @@ class Clock:
         image=None if image is None else SecretBytes(image.data),
         image_width=image and image.width,
         image_height=image and image.height,
+        old_result=scan.old_result,
+        matcher_setting=scan.setting,
+        decided_by=scan.decided_by,
       )
-      await asyncio.to_thread(self._store.insert_scan, row, settled=scan.result is not ScanResult.MATCHED)
+      if scan.afis is not None:
+        row = row.model_copy(update=_afis_fields(scan.afis))
+      await asyncio.to_thread(self._store.insert_scan, row, settled=scan.result is not ScanResult.MATCHED, afis_pending=pending)
     except Exception:
       logger.exception("could not log a fingerprint scan")  # no bytes in the message: the scan is biometric
       return None
+    if pending:  # the answer may never come (Review Focus 2): wake the push just after the grace is over
+      asyncio.get_running_loop().call_later(AFIS_GRACE.total_seconds() + 1, self._wake_scan_listeners)
     if scan.result is not ScanResult.MATCHED:
-      for cb in self._scan_listeners:
-        cb()
+      self._wake_scan_listeners()
     return row.id
+
+  async def record_afis(self, scan_id: UUID, afis: AfisAnswer) -> None:
+    """Add SourceAFIS's late answer (under `old`) to its scan, whether or not the row is stored yet. Never raises."""
+    try:
+      await asyncio.to_thread(self._store.attach_afis, scan_id, _afis_fields(afis))
+    except Exception:
+      logger.exception("could not record SourceAFIS's answer for fingerprint scan %s", scan_id)
+      return
+    self._wake_scan_listeners()
+
+  def _wake_scan_listeners(self) -> None:
+    for cb in self._scan_listeners:
+      cb()
 
   async def settle_scan(self, scan_id: UUID, outcome: ScanOutcome, punch_id: UUID | None = None) -> None:
     """Record what became of a matched scan, releasing it to the push. Never raises, like `record_scan`."""
@@ -561,8 +604,7 @@ class Clock:
     except Exception:
       logger.exception("could not settle fingerprint scan %s", scan_id)
       return
-    for cb in self._scan_listeners:
-      cb()
+    self._wake_scan_listeners()
 
   async def add_employee(self, new: NewEmployee, pin: SecretStr) -> Employee:
     """Create an employee at this clock, saved locally and pushed when the database is reachable (§6.4, §6.6).

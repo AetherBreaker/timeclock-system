@@ -16,13 +16,14 @@ from aeth_ext.errors.shutdown import ShutdownPhase, register_for_shutdown
 from nicegui import app, ui
 
 # First party imports
+from timeclock_system.afis import SourceAfisScorer
 from timeclock_system.app_status import read_open_clip, write_status
 from timeclock_system.clock import Clock
 from timeclock_system.crash_alerts import CrashAlertWriter, register_crash_alert_writer
 from timeclock_system.fprint_reader import FprintMatching, FprintReader
 from timeclock_system.heartbeat import heartbeat_loop
 from timeclock_system.recorder_watch import recorder_watch_loop
-from timeclock_system.scanner import Scanner
+from timeclock_system.scanner import MatchRules, Scanner
 from timeclock_system.settings import ClockSettings
 from timeclock_system.store import LocalStore
 from timeclock_system.sync import DatabaseSync
@@ -99,7 +100,7 @@ def serve(project_name: str) -> None:  # noqa: C901, PLR0915 - one linear wiring
     if loop is not None:
       loop.call_soon_threadsafe(lambda: keep("Scanner event", controller.on_scanner_event(ev)))
 
-  scanner = Scanner(reader, post, matching=FprintMatching())
+  scanner = Scanner(reader, post, matching=FprintMatching(), afis=SourceAfisScorer())
   sync = DatabaseSync(clock, store, settings.conninfo(), alert=send_alert)
   controller = KioskController(clock, scanner, tz=settings.tz, status_dir=settings.status_dir)
 
@@ -110,8 +111,12 @@ def serve(project_name: str) -> None:  # noqa: C901, PLR0915 - one linear wiring
   async def refresh_gallery() -> None:
     # Settings read after the await: a refresh that stalls in it must not put back what a newer one already applied.
     prints = await clock.gallery()
+    afis = await clock.afis_gallery(prints)
     s = clock.settings()
-    scanner.set_gallery(prints, s.fingerprint_match_margin, s.fingerprint_match_min_score, s.registration_resemblance_bar)
+    rules = MatchRules(
+      s.fingerprint_match_margin, s.fingerprint_match_min_score, s.fingerprint_matcher, s.afis_match_min_score, s.afis_match_margin
+    )
+    scanner.set_gallery(prints, afis, rules, s.registration_resemblance_bar)
 
   async def tick_forever() -> None:
     # An app task, not a page timer, so business hours drive the reader with no browser connected.

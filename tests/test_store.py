@@ -35,7 +35,7 @@ from timeclock_schema.models import (
 )
 
 # First party imports
-from timeclock_system.store import LocalStore, UnreadableRowError
+from timeclock_system.store import AFIS_GRACE, LocalStore, UnreadableRowError
 
 if TYPE_CHECKING:
   # Standard library imports
@@ -626,10 +626,96 @@ def test_settle_open_scans_leaves_the_outcome_empty(store: LocalStore) -> None:
 
 def test_the_scan_push_query_uses_the_settled_index(store: LocalStore, db_path: Path) -> None:
   store.insert_scan(scan(), settled=True)  # the schema is created on open
-  plan = query(db_path, "EXPLAIN QUERY PLAN SELECT id, json FROM fingerprint_scans WHERE settled = 1 ORDER BY at, rowid LIMIT 50")
+  plan = query(
+    db_path,
+    "EXPLAIN QUERY PLAN SELECT id, json FROM fingerprint_scans WHERE settled = 1 AND (afis_pending = 0 OR at < 'x') "
+    "ORDER BY at, rowid LIMIT 50",
+  )
   detail = " ".join(row[3] for row in plan)
   assert "fingerprint_scans_settled_at" in detail
   assert "TEMP B-TREE" not in detail
+
+
+def afis_update(print_id: UUID) -> dict[str, object]:
+  """SourceAFIS's fields for a scan, as `Clock.record_afis` hands them over."""
+  return {
+    "afis_best_fingerprint_id": print_id,
+    "afis_best_employee_id": 1,
+    "afis_best_finger": Finger.LEFT_INDEX,
+    "afis_best_score": 41.5,
+    "afis_scores": {print_id: 41.5},
+    "afis_result": ScanResult.MATCHED,
+    "afis_ms": 30,
+  }
+
+
+def test_afis_answer_before_the_row_is_stored(store: LocalStore, db_path: Path) -> None:
+  # Review Focus 2: under `old` the answer is posted right behind the decision, so it can reach the store first.
+  s, fid = scan(), uuid4()
+  store.attach_afis(s.id, afis_update(fid))
+  store.insert_scan(s, settled=True, afis_pending=True)
+  [got] = store.unsynced_scans(now=s.at)  # not held: the parked answer cleared the wait
+  assert (got.afis_best_fingerprint_id, got.afis_result, got.afis_scores, got.afis_ms) == (fid, ScanResult.MATCHED, {fid: 41.5}, 30)
+  assert got.best_score == s.best_score
+  assert query(db_path, "SELECT count(*) FROM scan_afis_early") == [(0,)]
+
+
+def test_afis_answer_after_the_row_is_stored(store: LocalStore, db_path: Path) -> None:
+  s, fid = scan(), uuid4()
+  store.insert_scan(s, settled=True, afis_pending=True)
+  assert store.unsynced_scans(now=s.at) == []
+  store.attach_afis(s.id, afis_update(fid))
+  [got] = store.unsynced_scans(now=s.at)
+  assert (got.afis_best_fingerprint_id, got.afis_best_score, got.afis_result) == (fid, 41.5, ScanResult.MATCHED)
+  assert got.probe == s.probe
+  assert query(db_path, "SELECT count(*) FROM scan_afis_early") == [(0,)]
+
+
+def test_pending_scan_waits_for_its_afis_answer_then_the_grace(store: LocalStore) -> None:
+  # Review Focus 2: an answer that never comes (a restart mid-scan) holds the row back only for the grace.
+  s = scan()
+  store.insert_scan(s, settled=True, afis_pending=True)
+  assert store.unsynced_scans(now=s.at + AFIS_GRACE - timedelta(seconds=1)) == []
+  [got] = store.unsynced_scans(now=s.at + AFIS_GRACE + timedelta(seconds=1))
+  assert (got.id, got.afis_result, got.afis_scores) == (s.id, None, {})
+
+
+def test_an_open_pending_scan_still_waits_for_its_outcome(store: LocalStore) -> None:
+  s = scan()
+  store.insert_scan(s, settled=False, afis_pending=True)
+  store.attach_afis(s.id, afis_update(uuid4()))
+  assert store.unsynced_scans(now=s.at) == []
+  store.settle_scan(s.id, ScanOutcome.PUNCHED)
+  [got] = store.unsynced_scans(now=s.at)
+  assert (got.outcome, got.afis_result) == (ScanOutcome.PUNCHED, ScanResult.MATCHED)
+
+
+def test_startup_drops_parked_answers_past_the_grace(db_path: Path) -> None:
+  # Their scans were never stored, for example after a restart mid-scan.
+  s = LocalStore(db_path)
+  stale, fresh = uuid4(), uuid4()
+  s.attach_afis(stale, afis_update(uuid4()))
+  s.attach_afis(fresh, afis_update(uuid4()))
+  s.close()
+  old = (datetime.now(UTC) - AFIS_GRACE - timedelta(seconds=1)).isoformat(timespec="microseconds")
+  raw(db_path, "UPDATE scan_afis_early SET at = ? WHERE id = ?", (old, str(stale)))
+  LocalStore(db_path).close()
+  assert query(db_path, "SELECT id FROM scan_afis_early") == [(str(fresh),)]
+
+
+def test_an_older_store_gains_the_afis_pending_column(db_path: Path) -> None:
+  conn = sqlite3.connect(db_path)
+  conn.execute(
+    "CREATE TABLE fingerprint_scans (id TEXT PRIMARY KEY, at TEXT NOT NULL, settled INTEGER NOT NULL, json TEXT NOT NULL, probe BLOB, image BLOB)"
+  )
+  conn.commit()
+  conn.close()
+  s = LocalStore(db_path)
+  try:
+    s.insert_scan(scan(), settled=True, afis_pending=True)
+    assert len(s.unsynced_scans(now=T + AFIS_GRACE * 2)) == 1
+  finally:
+    s.close()
 
 
 def afis(fid: UUID, *, active: bool = True, built_at: datetime = T, vid: UUID | None = None) -> AfisPrint:

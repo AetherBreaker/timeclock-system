@@ -37,6 +37,7 @@ from timeclock_system.clock import (
 from timeclock_system.hours import is_open
 from timeclock_system.registration import PRESSES, Done, NextPress, Session, TooSimilar
 from timeclock_system.scanner import (
+  AfisAnswered,
   Captured,
   EnrollFailed,
   FingerStatus,
@@ -724,11 +725,15 @@ class KioskController:
 
   # -- entry points ---------------------------------------------------------------------------------------------
 
-  async def on_scanner_event(self, ev: ScannerEvent) -> None:  # noqa: C901  # one event, read top to bottom
+  async def on_scanner_event(self, ev: ScannerEvent) -> None:  # noqa: C901, PLR0912  # one event, read top to bottom
     """Apply one event the scanner posted.
 
     The reader line reports the reader alone; each screen keeps its own error line for who scanned, roles and PINs.
+    A late SourceAFIS answer only reaches the scan log, outside the transition: it changes nothing on screen.
     """
+    if isinstance(ev, AfisAnswered):
+      await self._clock.record_afis(ev.scan_id, ev.afis)
+      return
     async with self._transition():
       now = self._mono()
       s = self._screen
