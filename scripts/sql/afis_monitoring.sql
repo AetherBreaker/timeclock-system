@@ -35,16 +35,18 @@ GROUP BY e.id
 ORDER BY uncovered DESC, employee_name;
 
 -- name: lead_rule_what_if
--- With `\set lead 10`: of SourceAFIS-decided matches, how many led the runner-up by less than :lead, and how many of those
--- punched as someone other than the SourceAFIS best. No runner-up counts as a lead of the whole score; matches with no
--- punch can't be judged wrong.
+-- With `\set lead 10`: of SourceAFIS-decided matches, how many led the runner-up by less than :lead, and of those, how many
+-- show a sign of the wrong person. The punch is always SourceAFIS's pick, so the signs are a later correction of the punch
+-- (an amend, or a void: both are punch_corrections rows) and the old matcher matching someone else. No runner-up counts as
+-- a lead of the whole score.
 SELECT count(*) AS matches,
        count(*) FILTER (WHERE under) AS under_lead,
-       count(*) FILTER (WHERE under AND wrong) AS wrong_person
+       count(*) FILTER (WHERE under AND corrected) AS corrected,
+       count(*) FILTER (WHERE under AND old_disagrees) AS old_disagrees
 FROM (
   SELECT s.afis_best_score - coalesce(s.afis_other_score, 0) < :lead AS under,
-         p.employee_id IS DISTINCT FROM s.afis_best_employee_id AND p.id IS NOT NULL AS wrong
+         EXISTS (SELECT FROM punch_corrections c WHERE c.punch_id = s.punch_id) AS corrected,
+         s.old_result = 'matched' AND s.best_employee_id IS DISTINCT FROM s.afis_best_employee_id AS old_disagrees
   FROM fingerprint_scans s
-  LEFT JOIN punches p ON p.id = s.punch_id
   WHERE s.decided_by = 'sourceafis' AND s.result = 'matched'
 ) m;

@@ -8,7 +8,7 @@ Needs `TIMECLOCK_TEST_PG_DSN` like test_sync.py, whose `pg` fixture it reuses.
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, LiteralString, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 # Third party imports
 import psycopg
@@ -41,18 +41,39 @@ async def test_monitoring_queries(pg: Pg) -> None:
   bob = await seed_employee(pg, "Bob", pin_username="1002")
   ann_print = await seed_print(pg, ann)
   bob_print = await seed_print(pg, bob)
-  punch_id, scan_id, agree_id = uuid4(), uuid4(), uuid4()
   with psycopg.connect(pg.admin_dsn) as conn:
     conn.execute("INSERT INTO backend.environment (tz) VALUES ('America/Chicago')")
-    conn.execute(
-      "INSERT INTO punches (id, employee_id, kind, at, instance_id) VALUES (%s, %s, 'clock_in', now(), '2')", (punch_id, ann)
-    )
-    conn.execute(
-      "INSERT INTO fingerprint_scans (id, at, instance_id, result, margin, punch_id, old_result, best_employee_id, best_fingerprint_id,"
-      " afis_best_employee_id, afis_best_fingerprint_id, afis_best_score, afis_other_score, afis_result, matcher_setting, decided_by)"
-      " VALUES (%s, now(), '2', 'matched', 25, %s, 'matched', %s, %s, %s, %s, 50, 45, 'matched', 'sourceafis', 'sourceafis')",
-      (scan_id, punch_id, ann, ann_print, bob, bob_print),
-    )
+    # Bob's print is covered; Ann's has only an inactive version, so it isn't.
+    for fingerprint_id, active in ((bob_print, True), (ann_print, False)):
+      conn.execute(
+        "INSERT INTO afis_prints (id, fingerprint_id, templates, source, active, built_at, instance_id)"
+        " VALUES (%s, %s, ARRAY['t'::bytea], 'registration', %s, now(), '2')",
+        (uuid4(), fingerprint_id, active),
+      )
+
+    def scan(punched: int, old: tuple[str, int], afis: tuple[int, float, float | None]) -> UUID:
+      # As a clock writes a SourceAFIS-decided match: the punch is SourceAFIS's pick. `old` is (result, best employee),
+      # `afis` (best employee, best score, runner-up score).
+      punch_id, scan_id = uuid4(), uuid4()
+      conn.execute(
+        "INSERT INTO punches (id, employee_id, kind, at, instance_id) VALUES (%s, %s, 'clock_in', now(), '2')", (punch_id, punched)
+      )
+      conn.execute(
+        "INSERT INTO fingerprint_scans (id, at, instance_id, result, margin, punch_id, old_result, best_employee_id,"
+        " afis_best_employee_id, afis_best_score, afis_other_score, afis_result, matcher_setting, decided_by)"
+        " VALUES (%s, now(), '2', 'matched', 25, %s, %s, %s, %s, %s, %s, 'matched', 'sourceafis', 'sourceafis')",
+        (scan_id, punch_id, *old, *afis),
+      )
+      return punch_id
+
+    # Under the lead: the old matcher matched Ann, SourceAFIS punched Bob, and the punch was later voided.
+    voided = scan(bob, ("matched", ann), (bob, 50, 45))
+    conn.execute("INSERT INTO punch_corrections (punch_id, action) VALUES (%s, 'void')", (voided,))
+    scan(ann, ("too_weak", ann), (ann, 50, 42))  # under the lead, nothing against it
+    # A clear lead (no runner-up): its amend and the old matcher's other pick don't count.
+    amended = scan(ann, ("matched", bob), (ann, 80, None))
+    conn.execute("INSERT INTO punch_corrections (punch_id, action, new_kind) VALUES (%s, 'amend', 'clock_out')", (amended,))
+    agree_id = uuid4()
     conn.execute(
       "INSERT INTO fingerprint_scans (id, at, instance_id, result, margin, old_result, best_employee_id, afis_best_employee_id,"
       " afis_best_score, afis_result, matcher_setting, decided_by)"
@@ -63,8 +84,10 @@ async def test_monitoring_queries(pg: Pg) -> None:
   results = {name: run(pg, query) for name, query in queries.items()}
 
   decisions = sorted((r["decided_by"], r["scans"], r["matched"]) for r in results["daily_decisions"])
-  assert decisions == [("old", 1, 1), ("sourceafis", 1, 1)]
-  assert [r["id"] for r in results["disagreements"]] == [scan_id]
-  assert "Bob" in results["disagreements"][0]["afis_employee_name"]
-  assert {r["employee_name"]: r["uncovered"] for r in results["uncovered_fingers"]} == {"Ann Lee": 1, "Bob Lee": 1}
-  assert [(r["matches"], r["under_lead"], r["wrong_person"]) for r in results["lead_rule_what_if"]] == [(1, 1, 1)]
+  assert decisions == [("old", 1, 1), ("sourceafis", 3, 3)]
+  assert len(results["disagreements"]) == 3  # noqa: PLR2004  # every SourceAFIS-decided scan above; not the agreeing one
+  assert agree_id not in {r["id"] for r in results["disagreements"]}
+  assert {r["afis_employee_name"] for r in results["disagreements"]} == {"Ann Lee", "Bob Lee"}
+  assert {r["employee_name"]: r["uncovered"] for r in results["uncovered_fingers"]} == {"Ann Lee": 1}
+  [what_if] = results["lead_rule_what_if"]
+  assert (what_if["matches"], what_if["under_lead"], what_if["corrected"], what_if["old_disagrees"]) == (3, 2, 1, 1)
