@@ -405,7 +405,10 @@ class DatabaseSync:
       except psycopg.errors.ForeignKeyViolation as e:
         # The print was deleted in the database while this version waited: nothing to attach it to, so drop it, once.
         logger.warning("dropping SourceAFIS version %s: its fingerprint %s is gone from the database", v.id, v.fingerprint_id)
-        self._alert("SourceAFIS print dropped", f"Version {v.id} of fingerprint {v.fingerprint_id} was deleted in the database: {e}")
+        self._alert(
+          "SourceAFIS print dropped",
+          f"Fingerprint {v.fingerprint_id} was deleted in the database, so this clock dropped its SourceAFIS version {v.id}: {e}",
+        )
         await asyncio.to_thread(self._store.delete_afis_print, v.id)
         self._clock.notify_changed({"fingerprints"})
         continue
