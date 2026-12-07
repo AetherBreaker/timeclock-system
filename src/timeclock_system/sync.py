@@ -18,7 +18,17 @@ from uuid import UUID
 import psycopg
 from psycopg.rows import DictRow, dict_row
 from psycopg.types.json import Jsonb
-from timeclock_schema.models import BusinessHours, Employee, Fingerprint, Group, Punch, PunchCorrection, RuleRow, Settings
+from timeclock_schema.models import (
+  AfisPrint,
+  BusinessHours,
+  Employee,
+  Fingerprint,
+  Group,
+  Punch,
+  PunchCorrection,
+  RuleRow,
+  Settings,
+)
 from timeclock_schema.wire import NOTIFY_CHANNEL, Notification
 
 if TYPE_CHECKING:
@@ -47,11 +57,15 @@ _SELECT: Final[dict[str, LiteralString]] = {
     "SELECT auto_clock_out_enabled, auto_clock_out_run_time, auto_clock_out_stamp_time, lunches_enabled, breaks_enabled, "
     "paid_break_minutes, break_limit_minutes, weekly_hours_alert, save_scan_images, fingerprint_match_margin, "
     "fingerprint_match_min_score, registration_min_detail_points, registration_max_detail_points, registration_centre_tolerance, "
-    "registration_agreement_bar, registration_agreement_needed, registration_resemblance_bar FROM config.settings"
+    "registration_agreement_bar, registration_agreement_needed, registration_resemblance_bar, fingerprint_matcher, "
+    "afis_match_min_score, afis_match_margin, afis_refine_wait_days, afis_refine_scans, afis_refine_screen_bar, "
+    "afis_refine_weekly FROM config.settings"
   ),
   "punches": "SELECT id, employee_id, kind, at, instance_id, automatic, received_at, db_login FROM punches",
   "punch_corrections": "SELECT id, punch_id, action, new_at, new_kind, note, recorded_at FROM punch_corrections",
   "fingerprints": "SELECT id, employee_id, finger, template, registered_at, instance_id, db_login FROM fingerprints",
+  # Only the active version is mirrored; a swap notifies both rows, and the one now inactive drops out of the by-id fetch.
+  "afis_prints": "SELECT id, fingerprint_id, templates, source, active, built_at, instance_id FROM afis_prints WHERE active",
 }
 # Every employee's punches before the window with no clock-out at or after them: an open shift's tail, however old, so a
 # shift begun at another clock while this one was offline across Monday 00:00 still offers a clock-out (§6.6 step 3).
@@ -66,6 +80,7 @@ _CHANGE_NAME: Final[dict[str, ChangeTable]] = {
   "groups": "groups",
   "rules": "rules",
   "fingerprints": "fingerprints",
+  "afis_prints": "fingerprints",  # the gallery rebuilds on a print change, and the SourceAFIS side rides on it
   "punches": "punches",
   "punch_corrections": "punch_corrections",
   "config.business_hours": "business_hours",
@@ -91,6 +106,15 @@ _BYPASS_COLUMNS: Final[set[str]] = {"id", "punch_id", "employee_id", "manager_id
 _INSERT_FINGERPRINT: Final = (
   "INSERT INTO fingerprints (id, employee_id, finger, template, registered_at, instance_id) "
   "VALUES (%(id)s, %(employee_id)s, %(finger)s, %(template)s, %(registered_at)s, %(instance_id)s) ON CONFLICT (id) DO NOTHING"
+)
+_INSERT_AFIS_PRINT: Final = (
+  "INSERT INTO afis_prints (id, fingerprint_id, templates, source, active, built_at, instance_id) "
+  "VALUES (%(id)s, %(fingerprint_id)s, %(templates)s, %(source)s::afis_print_source, %(active)s, %(built_at)s, %(instance_id)s) "
+  "ON CONFLICT (id) DO NOTHING"
+)
+_INSERT_AFIS_PRINT_IMAGE: Final = (
+  "INSERT INTO afis_print_images (afis_print_id, position, image, width, height, scan_id) "
+  "VALUES (%(afis_print_id)s, %(position)s, %(image)s, %(width)s, %(height)s, %(scan_id)s) ON CONFLICT DO NOTHING"
 )
 _DELETE_FINGERPRINT: Final = "DELETE FROM fingerprints WHERE id = %(id)s"  # zero rows (already gone) is fine
 _INSERT_FINGERPRINT_CHANGE: Final = (
@@ -251,6 +275,7 @@ class DatabaseSync:
     }
     hours = await self._fetch(conn, BusinessHours, _SELECT["config.business_hours"])
     fingerprints = await self._fetch(conn, Fingerprint, _SELECT["fingerprints"])
+    afis_prints = await self._fetch(conn, AfisPrint, _SELECT["afis_prints"])
     settings = await self._fetch(conn, Settings, _SELECT["config.settings"])
 
     def store_all() -> None:
@@ -265,6 +290,7 @@ class DatabaseSync:
           self._store.replace_table(table, rows)
       self._store.replace_table("business_hours", hours)
       self._store.replace_db_fingerprints(fingerprints)
+      self._store.replace_db_afis_prints(afis_prints)
       self._store.set_settings(settings[0] if settings else Settings())
 
     await asyncio.to_thread(store_all)
@@ -302,7 +328,7 @@ class DatabaseSync:
       self._clock.notify_changed({"employees"})
 
   async def _push_fingerprints(self, conn: AsyncConnection[DictRow]) -> None:
-    """Push removals, then prints, then the change log; split out of `_push` for C901.
+    """Push removals, then prints, then their SourceAFIS versions, then the change log; split out of `_push` for C901.
 
     Removals go first, so a finger removed and registered again while offline frees its one-per-finger slot before the
     new print lands. A re-register deletes the old print in the new one's transaction, for the same reason.
@@ -330,6 +356,7 @@ class DatabaseSync:
         self._refused_record("fingerprint", f.id, f"employee {f.employee_id}, {f.finger.value}", e)
         continue
       await asyncio.to_thread(self._store.mark_fingerprint_synced, f.id)
+    await self._push_afis_prints(conn)
     for c in await asyncio.to_thread(self._store.unsynced_fingerprint_changes):
       try:
         await conn.execute(
@@ -344,6 +371,40 @@ class DatabaseSync:
         self._refused_record("fingerprint change", c.id, f"employee {c.employee_id}, {c.action.value} {c.finger.value}", e)
         continue
       await asyncio.to_thread(self._store.mark_fingerprint_change_synced, c.id)
+
+  async def _push_afis_prints(self, conn: AsyncConnection[DictRow]) -> None:
+    """Push the SourceAFIS versions built here, each with its images in one transaction; split out for C901."""
+    # Read after the prints are pushed, so a registration's version goes up in the same pass as its print.
+    for v in await asyncio.to_thread(self._store.unsynced_afis_prints):
+      try:
+        async with conn.transaction():
+          await conn.execute(
+            _INSERT_AFIS_PRINT,
+            {
+              **v.model_dump(include={"id", "fingerprint_id", "active", "built_at", "instance_id"}),
+              "templates": [t.get_secret_value() for t in v.templates],
+              "source": v.source.value,
+            },
+          )
+          for image in await asyncio.to_thread(self._store.afis_print_images, v.id):
+            await conn.execute(
+              _INSERT_AFIS_PRINT_IMAGE,
+              {
+                **image.model_dump(include={"afis_print_id", "position", "width", "height", "scan_id"}),
+                "image": image.image.get_secret_value(),
+              },
+            )
+      except psycopg.errors.ForeignKeyViolation as e:
+        # The print was deleted in the database while this version waited: nothing to attach it to, so drop it, once.
+        logger.warning("dropping SourceAFIS version %s: its fingerprint %s is gone from the database", v.id, v.fingerprint_id)
+        self._alert("SourceAFIS print dropped", f"Version {v.id} of fingerprint {v.fingerprint_id} was deleted in the database: {e}")
+        await asyncio.to_thread(self._store.delete_afis_print, v.id)
+        self._clock.notify_changed({"fingerprints"})
+        continue
+      except (psycopg.errors.IntegrityError, psycopg.errors.DataError) as e:
+        self._refused_record("SourceAFIS print", v.id, f"fingerprint {v.fingerprint_id}", e)
+        continue
+      await asyncio.to_thread(self._store.mark_afis_print_synced, v.id)
 
   async def _push(self, conn: AsyncConnection[DictRow]) -> None:
     """Push unsynced records (§6.6 step 4, R38): employees, punches, then fingerprints, then PIN logins that punched nothing.
@@ -425,9 +486,9 @@ class DatabaseSync:
       return
     self._clock.notify_changed({change})
 
-  async def _apply_row(self, conn: AsyncConnection[DictRow], table: str, row_id: str) -> bool:
+  async def _apply_row(self, conn: AsyncConnection[DictRow], table: str, row_id: str) -> bool:  # noqa: PLR0912  # one branch per mirrored table
     """Mirror or delete the one row a notification names; False if it's ignored. Split out of `_apply` for C901."""
-    by_id = _SELECT[table] + " WHERE id = %(id)s"
+    by_id = _SELECT[table] + " WHERE id = %(id)s"  # afis_prints builds its own: its SELECT already has a WHERE
     if table in _ROW_MIRRORED:
       rows = await self._fetch(conn, _ROW_MIRRORED[table], by_id, id=int(row_id))
       await asyncio.to_thread(lambda: self._store.upsert(table, rows[0]) if rows else self._store.delete(table, int(row_id)))
@@ -447,6 +508,12 @@ class DatabaseSync:
         await asyncio.to_thread(self._store.upsert_correction, corrections[0])
       else:
         await asyncio.to_thread(self._store.delete_correction, UUID(row_id))
+    elif table == "afis_prints":
+      versions = await self._fetch(conn, AfisPrint, _SELECT[table] + " AND id = %(id)s", id=UUID(row_id))
+      if versions:
+        await asyncio.to_thread(self._store.upsert_db_afis_print, versions[0])
+      else:
+        await asyncio.to_thread(self._store.delete_afis_print, UUID(row_id))
     else:  # fingerprints
       fingerprints = await self._fetch(conn, Fingerprint, by_id, id=UUID(row_id))
       if fingerprints:

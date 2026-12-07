@@ -19,6 +19,7 @@ from uuid import uuid4
 # Third party imports
 import bcrypt
 from pydantic import SecretBytes, SecretStr
+from timeclock_afis import Template
 from timeclock_schema.enums import (
   BypassReason,
   EmployeeRole,
@@ -44,12 +45,13 @@ from timeclock_schema.rules import RuleContext, RuleValidationError, ValidatedRu
 from timeclock_schema.shifts import EmployeeState, apply_corrections, build_timeline, total_hours, week_bounds
 
 # First party imports
+from timeclock_system.afis import AfisGalleryPrint
 from timeclock_system.hours import applicable_hours
 from timeclock_system.matching import GalleryPrint
 
 if TYPE_CHECKING:
   # Standard library imports
-  from collections.abc import Callable, Iterable
+  from collections.abc import Callable, Iterable, Sequence
   from uuid import UUID
   from zoneinfo import ZoneInfo
 
@@ -228,6 +230,7 @@ class Clock:
     self._groups: dict[int, Group] = {}
     self._hours: tuple[BusinessHours, ...] = ()
     self._settings = Settings()
+    self._afis_templates: dict[UUID, tuple[Template, ...]] = {}  # deserialized versions, by version id
     self._alerted_rules: set[tuple[int, datetime]] = set()
     self._change_listeners: list[Callable[[frozenset[ChangeTable]], None]] = []
     self._record_listeners: list[Callable[[Record], None]] = []
@@ -682,6 +685,24 @@ class Clock:
       key=lambda f: (f.employee_id not in latest, -latest[f.employee_id].timestamp() if f.employee_id in latest else 0.0, str(f.id))
     )
     return [GalleryPrint(f.id, f.employee_id, f.template.get_secret_value(), f.finger) for f in shown]
+
+  async def afis_gallery(self, prints: Sequence[GalleryPrint]) -> list[AfisGalleryPrint]:
+    """Return the active SourceAFIS version of each of `prints` that has one, in `prints`' order.
+
+    Templates are deserialized once per version; a version no longer stored drops out of the cache.
+    """
+    versions = {v.fingerprint_id: v for v in await asyncio.to_thread(self._store.afis_prints)}
+    live = {v.id for v in versions.values()}
+    self._afis_templates = {vid: t for vid, t in self._afis_templates.items() if vid in live}
+    gallery: list[AfisGalleryPrint] = []
+    for p in prints:
+      v = versions.get(p.print_id)
+      if v is None:
+        continue
+      if v.id not in self._afis_templates:
+        self._afis_templates[v.id] = tuple(Template.from_bytes(t.get_secret_value()) for t in v.templates)
+      gallery.append(AfisGalleryPrint(p.print_id, p.employee_id, p.finger, self._afis_templates[v.id]))
+    return gallery
 
   # -- weekly prune -------------------------------------------------------------------------------------------------
 
