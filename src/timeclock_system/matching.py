@@ -24,6 +24,7 @@ if TYPE_CHECKING:
   from collections.abc import Callable, Sequence
 
   # First party imports
+  from timeclock_system.afis import ScanImage
   from timeclock_system.registration import Minutiae
 
 LOGGER = logging.getLogger(__name__)
@@ -96,6 +97,7 @@ class _Pending:
   """A press whose jobs aren't all back yet."""
 
   probe: bytes = field(repr=False)  # R15
+  image: ScanImage | None = field(default=None, repr=False)  # R15
   gallery_left: int = 0
   minutiae: Minutiae | None = field(default=None, repr=False)  # R15
   vs_session: dict[int, int] | None = None
@@ -164,7 +166,7 @@ class ScoringSession:
     with self._lock:
       return len(self._order)
 
-  def add(self, press_id: int, probe: bytes) -> None:
+  def add(self, press_id: int, probe: bytes, image: ScanImage | None = None) -> None:
     """Score a capture against the gallery and the session's earlier captures; a no-op once closed."""
     with self._lock:
       if self._closed:
@@ -172,7 +174,7 @@ class ScoringSession:
       earlier = tuple(self._probes.items())
       self._probes[press_id] = probe
       chunks = [c for k in range(self._cap) if (c := self._others[k :: self._cap])]
-      self._pending[press_id] = _Pending(probe, gallery_left=len(chunks))
+      self._pending[press_id] = _Pending(probe, image, gallery_left=len(chunks))
       self._order.append(press_id)
       self._jobs.extend(_Job("gallery", press_id, probe, chunk) for chunk in chunks)
       self._jobs.append(_Job("session", press_id, probe, earlier=earlier))
@@ -297,7 +299,9 @@ class ScoringSession:
       press_id = self._order.popleft()
       del self._pending[press_id]
       assert pending.minutiae is not None and pending.vs_session is not None  # `complete` says so
-      self._deliver(Press(press_id, pending.minutiae, pending.probe, pending.vs_session, pending.vs_gallery, pending.resembled))
+      self._deliver(
+        Press(press_id, pending.minutiae, pending.probe, pending.vs_session, pending.vs_gallery, pending.resembled, pending.image)
+      )
 
   def _failed(self, job: _Job, error: Exception) -> None:
     # R15: the error's type only, never its message's arguments.

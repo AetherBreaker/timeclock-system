@@ -16,7 +16,7 @@ from timeclock_schema.models import BusinessHours, Employee, Fingerprint, Group,
 from timeclock_schema.shifts import EmployeeState
 
 # First party imports
-from timeclock_system.afis import AfisAnswer
+from timeclock_system.afis import AfisAnswer, ScanImage
 from timeclock_system.clock import Approval, Clock, HoursSummary, NewEmployee, OverrideGrant
 from timeclock_system.registration import PRESSES, WINDOW, Done, Failure, OtherPrint, OtherRef, Press, TooSimilar
 from timeclock_system.scanner import (
@@ -224,6 +224,7 @@ def press(press_id: int, *, n: int = 40, cx: int = WINDOW[0] // 2, agrees: bool 
     f"probe-{press_id}".encode(),
     dict.fromkeys(range(press_id), GOOD if agrees else LOW),
     {MIA_PRINT: (0, 0, SIMILAR, 0, SIMILAR)} if like_mia else {},
+    image=ScanImage(f"image-{press_id}".encode(), 2, 3),
   )
 
 
@@ -545,6 +546,44 @@ async def test_done_merges_then_saves(kiosk: Kiosk, alerts: list[tuple[str, str]
   [c] = kiosk.store.unsynced_fingerprint_changes()
   assert (c.action, c.approved_by, c.pin_only) == (FingerprintChangeAction.ADD, None, None)
   assert alerts == []
+
+
+async def test_save_passes_the_merged_presses_images(kiosk: Kiosk, monkeypatch: pytest.MonkeyPatch) -> None:
+  saved: list[object] = []
+  real = kiosk.clock.register_fingerprint
+
+  async def spy(*args: object, **kwargs: object) -> Fingerprint:
+    saved.append(kwargs["press_images"])
+    return await real(*args, **kwargs)  # pyright: ignore[reportArgumentType]  # forwarded as called
+
+  monkeypatch.setattr(kiosk.clock, "register_fingerprint", spy)
+  await bob_registers(kiosk)
+  await kiosk.ctl.on_scanner_event(gallery())
+  for i in range(PRESSES - 1):
+    await pressed(kiosk, press(i))
+  await pressed(kiosk, press(PRESSES - 1, agrees=False))  # replaced: its image isn't in the print
+  await pressed(kiosk, press(PRESSES))
+  await kiosk.ctl.on_scanner_event(Merged(b"new-template"))
+  assert saved == [[ScanImage(f"image-{i}".encode(), 2, 3) for i in (0, 1, 2, 3, PRESSES)]]
+
+
+async def test_a_forced_save_passes_the_chosen_presses_images(kiosk: Kiosk, monkeypatch: pytest.MonkeyPatch) -> None:
+  saved: list[object] = []
+  real = kiosk.clock.register_fingerprint
+
+  async def spy(*args: object, **kwargs: object) -> Fingerprint:
+    saved.append(kwargs["press_images"])
+    return await real(*args, **kwargs)  # pyright: ignore[reportArgumentType]  # forwarded as called
+
+  monkeypatch.setattr(kiosk.clock, "register_fingerprint", spy)
+  await bob_registers(kiosk)
+  await kiosk.ctl.on_scanner_event(gallery())
+  for i in range(PRESSES):
+    await pressed(kiosk, press(i, agrees=i < PRESSES - 1))
+  await kiosk.ctl.force_save()
+  await kiosk.ctl.on_scanner_event(Merged(b"bob"))
+  await kiosk.ctl.on_scanner_event(matched(ADA))
+  assert saved == [[ScanImage(f"image-{i}".encode(), 2, 3) for i in range(PRESSES)]]
 
 
 async def test_a_session_takes_the_bars_current_at_its_start(kiosk: Kiosk) -> None:

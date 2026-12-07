@@ -707,7 +707,7 @@ class KioskController:
       r, chosen = change.registering, tuple(p.press_id for p in change.chosen)
       LOGGER.info("Registration saved past its checks by an admin: presses %s of %d", chosen, r.kept + r.replaced)
       if change.template is not None:
-        return await self._saved(r, change.template, approval, ())
+        return await self._saved(r, change.template, approval, (), change.chosen)
       return replace(r, verdict=Done(chosen, ()), approval=approval, touched_at=now)  # an approval faster than the merge
     if change.finger is None:
       on_file = await self._clock.prints_by_finger(change.employee_id)
@@ -838,9 +838,21 @@ class KioskController:
         self._screen, self._failed_at = replace(s, touched_at=now), now
         return ReaderMessage(text.RETRY, "error", now)
       case Registering(verdict=Done(flagged=flagged)), Merged(template=template):
-        self._screen = await self._saved(s, template, s.approval, flagged)
+        self._screen = await self._saved(
+          s,
+          template,
+          s.approval,
+          flagged,
+          s.session.pressed(s.verdict.chosen),  # pyright: ignore[reportOptionalMemberAccess]  # a verdict came from it
+        )
       case TooSimilarReview(allowed=True), Merged(template=template):
-        self._screen = await self._saved(s.registering, template, s.approval, s.verdict.flagged)
+        self._screen = await self._saved(
+          s.registering,
+          template,
+          s.approval,
+          s.verdict.flagged,
+          s.registering.session.pressed(s.verdict.chosen),  # pyright: ignore[reportOptionalMemberAccess]  # a verdict came from it
+        )
       case TooSimilarReview(), Merged(template=template):
         self._screen = replace(s, template=template)
       case _, EnrollFailed(reason=reason):
@@ -874,14 +886,20 @@ class KioskController:
     name = str(verdict.other.employee_id) if owner is None else owner.display_name
     return TooSimilarReview(r, verdict, name, approval, self._mono())
 
-  async def _saved(self, r: Registering, template: bytes, approval: Approval | None, flagged: tuple[OtherPrint, ...]) -> Screen:
+  async def _saved(
+    self, r: Registering, template: bytes, approval: Approval | None, flagged: tuple[OtherPrint, ...], merged: Sequence[Press]
+  ) -> Screen:
     """Save the registration's print, then alert each careless print it found (case B).
+
+    `merged`: the presses `template` was merged from; their images build the SourceAFIS print.
 
     Only an approved change or the add-employee flow shows the advice too. A first registration ends on the employee's
     punch menu, where it would name a coworker to them, even after an admin stepped in for a review.
     """
     replaces = None if r.change is None else r.change.fingerprint_id
-    await self._clock.register_fingerprint(r.employee_id, template, r.finger, approval=approval, replaces=replaces)
+    await self._clock.register_fingerprint(
+      r.employee_id, template, r.finger, approval=approval, replaces=replaces, press_images=[p.image for p in merged]
+    )
     lines: list[str] = []
     for p in flagged:
       owner = self._clock.employee(p.employee_id)
@@ -1144,7 +1162,13 @@ class KioskController:
         if s.template is None:
           self._screen = replace(s, allowed=True, touched_at=self._mono())
         else:
-          self._screen = await self._saved(s.registering, s.template, s.approval, s.verdict.flagged)
+          self._screen = await self._saved(
+            s.registering,
+            s.template,
+            s.approval,
+            s.verdict.flagged,
+            s.registering.session.pressed(s.verdict.chosen),  # pyright: ignore[reportOptionalMemberAccess]  # a verdict came from it
+          )
 
   async def reject(self) -> None:
     """The admin rejects a too-similar finger: nothing is saved, as when a registration fails, and another finger is asked for."""

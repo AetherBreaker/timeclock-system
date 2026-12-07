@@ -21,6 +21,9 @@ if TYPE_CHECKING:
   # Third party imports
   from timeclock_schema.models import Settings
 
+  # First party imports
+  from timeclock_system.afis import ScanImage
+
 LOGGER = logging.getLogger(__name__)
 
 WINDOW = (384, 290)  # the uru4000's image in pixels; minutiae are NIST coordinates (y up from the bottom edge)
@@ -55,6 +58,7 @@ class Press:
   vs_gallery: Mapping[UUID, tuple[int, ...]]  # score against each press of each other person's print, by print id
   # The other prints it scores the resemblance bar against, with their presses and agreement: how a session learns them.
   resembled: Mapping[UUID, OtherPrint] = field(default_factory=dict, repr=False)  # R15: biometric
+  image: ScanImage | None = field(default=None, repr=False)  # R15: biometric; the raw scan, for the SourceAFIS print
 
 
 @dataclass(frozen=True)
@@ -169,6 +173,11 @@ class Session:
     """Every other print some press scored the resemblance bar against: the registrant's finger may be identified as it."""
     bar = self._settings.registration_resemblance_bar
     return frozenset(pid for p in self._presses for pid, scores in p.vs_gallery.items() if any(x >= bar for x in scores))
+
+  def pressed(self, press_ids: Sequence[int]) -> tuple[Press, ...]:
+    """The presses made with these ids (a verdict's `chosen`), in that order."""
+    by_id = {p.press_id: p for p in self._presses}
+    return tuple(by_id[i] for i in press_ids)
 
   def best(self) -> tuple[Press, ...]:
     """The `PRESSES` best of every press so far, in order, for an admin's forced save; none of the checks apply to it.

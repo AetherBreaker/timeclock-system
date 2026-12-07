@@ -11,6 +11,7 @@ import pytest
 from timeclock_schema.enums import Finger
 
 # First party imports
+from timeclock_system.afis import ScanImage
 from timeclock_system.matching import GalleryPrint, ScoringSession
 from timeclock_system.registration import OtherPrint, Press
 from timeclock_system.scanner import ReaderFailure, ScanCancelled
@@ -134,6 +135,16 @@ def test_presses_are_delivered_in_capture_order(closing: list[ScoringSession]) -
   rec.wait(lambda: len(rec.delivered) == 2)  # noqa: PLR2004
   assert [p.press_id for p in rec.delivered] == [0, 1]
   assert s.outstanding == 0
+
+
+def test_a_press_keeps_its_image(closing: list[ScoringSession]) -> None:
+  rec = Recorder()
+  s = session(FakeMatching({}), gallery(1), rec)
+  closing.append(s)
+  s.add(0, b"p0", ScanImage(b"img", 2, 3))
+  s.add(1, b"p1", None)
+  rec.wait(lambda: len(rec.delivered) == 2)  # noqa: PLR2004
+  assert [p.image for p in rec.delivered] == [ScanImage(b"img", 2, 3), None]
 
 
 def test_a_press_scores_against_the_gallery_and_earlier_presses(closing: list[ScoringSession]) -> None:

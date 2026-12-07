@@ -437,6 +437,33 @@ async def test_register_fingerprint_stores_local_unsynced(env: Env) -> None:
   assert await env.clock.has_fingerprint(1)
 
 
+def ridge_image(name: str) -> ScanImage:
+  return ScanImage(gzip.decompress((Path(__file__).parent / "fixtures" / "afis" / f"{name}.raw.gz").read_bytes()), 384, 290)
+
+
+async def test_registration_builds_a_sourceafis_print(env: Env) -> None:
+  images = [ridge_image("ridges-0a"), None, ScanImage(b"short", 384, 290), ridge_image("ridges-2a")]  # one missing, one unusable
+  f = await env.clock.register_fingerprint(1, b"tmpl", Finger.LEFT_INDEX, press_images=images)
+  [v] = env.store.afis_prints()
+  assert (v.fingerprint_id, v.source, v.active, v.built_at, v.instance_id) == (f.id, AfisPrintSource.REGISTRATION, True, T, "dev")
+  assert len(v.templates) == 2  # noqa: PLR2004
+  stored = env.store.afis_print_images(v.id)
+  assert [(i.position, i.image.get_secret_value(), i.width, i.height, i.scan_id) for i in stored] == [
+    (0, images[0].data, 384, 290, None),
+    (1, images[3].data, 384, 290, None),
+  ]
+  [gallery_print] = await env.clock.afis_gallery(await env.clock.gallery())
+  assert gallery_print.print_id == f.id
+  probe = Template.from_image(images[3].data, 384, 290, SCAN_DPI)
+  assert max(Matcher(probe).match(t) for t in gallery_print.templates) >= 40  # noqa: PLR2004
+
+
+async def test_registration_without_images_builds_none(env: Env) -> None:
+  await env.clock.register_fingerprint(1, b"tmpl", Finger.LEFT_INDEX, press_images=[None, ScanImage(b"short", 384, 290)])
+  assert env.store.afis_prints() == []
+  assert env.store.unsynced_fingerprints() != []
+
+
 async def test_register_fingerprint_logs_an_add(env: Env) -> None:
   f = await env.clock.register_fingerprint(1, b"tmpl", Finger.RIGHT_THUMB)
   [c] = env.store.unsynced_fingerprint_changes()
