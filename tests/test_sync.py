@@ -824,7 +824,9 @@ async def test_a_version_whose_fingerprint_was_deleted_is_dropped_after_one_aler
   r.sync.wake()
   await eventually(lambda: r.store.unsynced_afis_prints() == [], "the version to be dropped")
   assert r.store.afis_prints() == []
-  assert len(r.alerts) == 1
+  [(subject, body)] = r.alerts
+  assert subject == "SourceAFIS print dropped"
+  assert body.startswith(f"Fingerprint {f.id} was deleted in the database, so this clock dropped its SourceAFIS version {v.id}")
   r.sync.wake()
   await asyncio.sleep(0.3)
   assert len(r.alerts) == 1
