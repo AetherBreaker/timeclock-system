@@ -1718,7 +1718,7 @@ wheels = [
 
 [[package]]
 name = "timeclock-backend"
-version = "0.28.0"
+version = "0.30.0"
 source = { editable = "backend" }
 dependencies = [
     { name = "aeth-ext", extra = ["async"] },
@@ -1729,6 +1729,7 @@ dependencies = [
     { name = "nicegui" },
     { name = "psycopg", extra = ["binary"] },
     { name = "psycopg-pool" },
+    { name = "timeclock-afis" },
     { name = "timeclock-schema" },
     { name = "tzdata" },
     { name = "xlsxwriter" },
@@ -1744,6 +1745,7 @@ requires-dist = [
     { name = "nicegui", specifier = ">=3.18,<4" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2.10" },
     { name = "psycopg-pool", specifier = ">=3.3.3" },
+    { name = "timeclock-afis", specifier = ">=0.2.0", index = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+simple" },
     { name = "timeclock-schema", specifier = ">=0.23.0", index = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+simple" },
     { name = "tzdata", specifier = ">=2026.5" },
     { name = "xlsxwriter", specifier = ">=3.3.1" },
@@ -1776,14 +1778,14 @@ wheels = [
 
 [[package]]
 name = "timeclock-schema"
-version = "0.23.0"
+version = "0.23.1"
 source = { registry = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+simple" }
 dependencies = [
     { name = "pydantic" },
 ]
-sdist = { url = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+f/c86/b9b789d3f0e43/timeclock_schema-0.23.0.tar.gz", hash = "sha256:c86b9b789d3f0e4376268a6fd540ede6d434f83665cb1a6fe1a9c218de0195fb" }
+sdist = { url = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+f/eb9/e2e944e3820bb/timeclock_schema-0.23.1.tar.gz", hash = "sha256:eb9e2e944e3820bb16a52903158911b3cbac87da79a104c5e8e59a88427380f3" }
 wheels = [
-    { url = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+f/870/c0484d1511844/timeclock_schema-0.23.0-py3-none-any.whl", hash = "sha256:870c0484d1511844554d32e482e44970d02ae1dcdf5988f1d53811120b99d3f9" },
+    { url = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+f/76f/c38bcd253a13a/timeclock_schema-0.23.1-py3-none-any.whl", hash = "sha256:76fc38bcd253a13abd5e8c0140f31c41635daf3e945f341d0effcc48d840cb07" },
 ]
 
 [[package]]
