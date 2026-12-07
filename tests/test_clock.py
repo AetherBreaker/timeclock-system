@@ -458,6 +458,34 @@ async def test_registration_builds_a_sourceafis_print(env: Env) -> None:
   assert max(Matcher(probe).match(t) for t in gallery_print.templates) >= 40  # noqa: PLR2004
 
 
+class _Panic(BaseException):  # stands in for pyo3's PanicException
+  pass
+
+
+async def test_registration_survives_a_sourceafis_failure(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+  images = [ridge_image("ridges-0a"), ridge_image("ridges-1a"), ridge_image("ridges-2a")]
+  real = Template.from_image
+  calls: list[int] = []
+
+  def flaky(pixels: bytes, width: int, height: int, dpi: float = 500.0) -> Template:
+    calls.append(1)
+    if len(calls) == 2:  # noqa: PLR2004
+      raise _Panic
+    return real(pixels, width, height, dpi)
+
+  monkeypatch.setattr("timeclock_system.clock.Template.from_image", flaky)
+  f = await env.clock.register_fingerprint(1, b"tmpl", Finger.LEFT_INDEX, press_images=images)
+  assert env.store.unsynced_fingerprints() == [(f, None)]
+  [v] = env.store.afis_prints()
+  assert len(v.templates) == 2  # noqa: PLR2004
+  assert [i.image.get_secret_value() for i in env.store.afis_print_images(v.id)] == [images[0].data, images[2].data]
+  calls.clear()
+  monkeypatch.setattr("timeclock_system.clock.Template.from_image", lambda *_a, **_k: (_ for _ in ()).throw(_Panic()))
+  g = await env.clock.register_fingerprint(1, b"tmpl2", Finger.RIGHT_THUMB, press_images=images)
+  assert [fp.id for fp, _ in env.store.unsynced_fingerprints()][-1] == g.id
+  assert [x.fingerprint_id for x in env.store.afis_prints()] == [f.id]
+
+
 async def test_registration_without_images_builds_none(env: Env) -> None:
   await env.clock.register_fingerprint(1, b"tmpl", Finger.LEFT_INDEX, press_images=[None, ScanImage(b"short", 384, 290)])
   assert env.store.afis_prints() == []
