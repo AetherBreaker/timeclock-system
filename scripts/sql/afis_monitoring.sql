@@ -50,3 +50,16 @@ FROM (
   FROM fingerprint_scans s
   WHERE s.decided_by = 'sourceafis' AND s.result = 'matched'
 ) m;
+
+-- name: afis_timing
+-- SourceAFIS's time per scan (extraction and scoring, ms) per clock per local day. Scans with no afis_ms (no image, or
+-- skipped under `old` while the clock's SourceAFIS worker was busy) are left out.
+SELECT (s.at AT TIME ZONE env.tz)::date AS day, s.instance_id, count(*) AS scans,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY s.afis_ms) AS median_ms,
+       percentile_cont(0.95) WITHIN GROUP (ORDER BY s.afis_ms) AS p95_ms,
+       max(s.afis_ms) AS max_ms
+FROM fingerprint_scans s
+CROSS JOIN backend.environment env
+WHERE s.afis_ms IS NOT NULL
+GROUP BY 1, 2
+ORDER BY 1 DESC, 2;
