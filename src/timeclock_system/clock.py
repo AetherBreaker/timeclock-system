@@ -684,15 +684,17 @@ class Clock:
     change = self._fingerprint_change(employee_id, finger, action, approval, now)
 
     def store() -> None:
-      # Extraction is CPU work, so it shares this thread; a ValueError drops that press (an unusable image) from the version.
+      # Extraction is CPU work, so it shares this thread; a failure drops that press (an unusable image) from the version.
       built: list[tuple[ScanImage, Template]] = []
       for image in press_images:
         if image is None:
           continue
         try:
           built.append((image, Template.from_image(image.data, image.width, image.height, SCAN_DPI)))
-        except ValueError:
-          logger.warning("a press image can't make a SourceAFIS template (%dx%d)", image.width, image.height)
+        except KeyboardInterrupt, SystemExit:
+          raise
+        except BaseException:  # SourceAFIS may never cost the old print its save; pyo3's PanicException is a BaseException
+          logger.exception("a press image can't make a SourceAFIS template (%dx%d)", image.width, image.height)  # never the bytes
       self._store.insert_fingerprint(f, origin="local", replaces=replaces)
       if built:
         v = AfisPrint(
