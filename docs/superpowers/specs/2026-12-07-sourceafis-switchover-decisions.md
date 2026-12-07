@@ -44,6 +44,7 @@ first, then Claude's own calls, which the owner can overturn while reading the d
       until it is flipped.
     - The owner flips it when ready for the live check.
 14. **Monitoring is database queries Claude runs on request.** There is no page.
+15. **Each of a print's 5 scans comes from a different day**, for variety. This was decided while reading the design.
 
 ## Claude's calls
 
@@ -55,8 +56,8 @@ first, then Claude's own calls, which the owner can overturn while reading the d
 - After the builder check:
   - **Refinement is keyed by the `fingerprints` row.** A re-registration starts fresh, and the old print's scans never
     rebuild the new one.
-  - **The selection rule is copied exactly from the replay's analysis code**, including its pool of at most 6 scans
-    per 7-day period.
+  - **The selection rule is copied exactly from the replay's analysis code**, plus the owner's one-per-day condition
+    (decision 15). The replay's cap of 6 scans a week is dropped, because the day rule now spreads the picks.
   - **Undo swaps versions, so it can be reversed.** On a switch-day build, which has no previous version, it makes the
     finger uncovered. Either way it puts the finger on hold until a line clears the hold, so refinement can't silently
     redo it.
