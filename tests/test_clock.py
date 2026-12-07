@@ -998,3 +998,32 @@ async def test_afis_gallery_follows_prints_and_caches_templates(env: Env) -> Non
   assert again[0].templates[0] is first[0].templates[0]  # from the cache, not deserialized again
   env.store.delete_afis_print(versions[1].id)
   assert await env.clock.afis_gallery(shown) == []
+
+
+async def test_an_unreadable_version_is_skipped(env: Env, caplog: pytest.LogCaptureFixture) -> None:
+  good_template = Template.from_image(ridge_image("ridges-0a").data, 384, 290, SCAN_DPI)
+  prints = [
+    Fingerprint(id=uuid4(), employee_id=n, finger=Finger.LEFT_INDEX, template=SecretBytes(b"t"), registered_at=T, instance_id="dev")
+    for n in (1, 2)
+  ]
+  versions = [
+    AfisPrint(
+      id=uuid4(),
+      fingerprint_id=f.id,
+      templates=(SecretBytes(body),),
+      source=AfisPrintSource.REGISTRATION,
+      active=True,
+      built_at=T,
+      instance_id="dev",
+    )
+    for f, body in zip(prints, (b"not a template", good_template.to_bytes()), strict=True)
+  ]
+  for f, v in zip(prints, versions, strict=True):
+    env.store.insert_fingerprint(f, origin="db")
+    env.store.upsert_db_afis_print(v)
+  shown = [GalleryPrint(f.id, f.employee_id, b"t", f.finger) for f in prints]
+  for _ in range(2):
+    assert [g.print_id for g in await env.clock.afis_gallery(shown)] == [prints[1].id]
+  bad = [r for r in caplog.records if str(versions[0].id) in r.getMessage()]
+  assert len(bad) == 1  # remembered, not retried on every refresh
+  assert "not a template" not in caplog.text

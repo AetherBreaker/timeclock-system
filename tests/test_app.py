@@ -4,14 +4,17 @@ import importlib
 import inspect
 import sys
 import types
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, override
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 # Third party imports
 import pytest
 import uvicorn
-from timeclock_schema.enums import FingerprintMatcher, ScanResult
-from timeclock_schema.models import Settings
+from pydantic import SecretBytes, SecretStr
+from timeclock_schema.enums import AfisPrintSource, EmployeeRole, Finger, FingerprintMatcher, ScanResult
+from timeclock_schema.models import AfisPrint, Employee, Fingerprint, Settings
 
 # First party imports
 from timeclock_system.clock import Clock
@@ -253,3 +256,43 @@ async def test_a_screen_error_shuts_the_clock_down(wired: dict[str, Any]) -> Non
 
 def test_the_crash_writer_is_registered_before_the_store_opens(wired: dict[str, Any]) -> None:
   assert wired["calls"] == ["writer", "store"]
+
+
+async def test_an_unreadable_sourceafis_version_does_not_stop_startup(wired_scanner: dict[str, Any]) -> None:
+  [startup] = wired_scanner["startup"]
+  scanner, clock = wired_scanner["scanner"], wired_scanner["clock"]
+  at = datetime(2026, 12, 1, tzinfo=UTC)
+  clock._store.replace_table(
+    "employees",
+    [
+      Employee(
+        id=1,
+        first_name="A",
+        last_name="B",
+        pin_username="11",
+        pin_hash=SecretStr("x"),
+        role=EmployeeRole.EMPLOYEE,
+        active=True,
+        updated_at=at,
+      )
+    ],
+  )
+  f = Fingerprint(id=uuid4(), employee_id=1, finger=Finger.LEFT_INDEX, template=SecretBytes(b"t"), registered_at=at, instance_id="1")
+  clock._store.insert_fingerprint(f, origin="db")
+  clock._store.upsert_db_afis_print(
+    AfisPrint(
+      id=uuid4(),
+      fingerprint_id=f.id,
+      templates=(SecretBytes(b"not a template"),),
+      source=AfisPrintSource.REGISTRATION,
+      active=True,
+      built_at=at,
+      instance_id="1",
+    )
+  )
+  asyncio.get_running_loop().set_exception_handler(lambda _loop, context: wired_scanner["contexts"].append(context))
+  await invoke_like_nicegui(startup)
+  assert wired_scanner["contexts"] == []
+  prints, afis, _, _ = scanner.galleries[-1]
+  assert [p.print_id for p in prints] == [f.id]  # pyright: ignore[reportAttributeAccessIssue]
+  assert afis == []  # the old matcher covers the finger

@@ -1205,6 +1205,16 @@ def test_same_afis_gallery_does_not(make: Callable[..., Harness]) -> None:
     h.reader.next_call("identify_end", timeout=0.3)
 
 
+def test_a_version_swap_restarts_identify(make: Callable[..., Harness]) -> None:
+  # A refine or undo swaps a print's version: the same print id with newly deserialized templates must reach the reader.
+  h = make(FakeReader())
+  h.reader.next_call("identify")
+  swapped = [AfisGalleryPrint(p.print_id, p.employee_id, p.finger, (cast("Template", object()),)) for p in AFIS_GALLERY]
+  h.scanner.set_gallery(GALLERY, swapped, rules(MARGIN, MIN_SCORE), BAR)
+  h.reader.next_call("identify_end", timeout=1.0)
+  h.reader.next_call("identify", timeout=1.0)
+
+
 class FakePanic(BaseException):
   """Stands in for pyo3's PanicException, which derives from BaseException, not Exception."""
 
