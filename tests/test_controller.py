@@ -4,7 +4,7 @@ import os
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time, timedelta
 from typing import TYPE_CHECKING, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 # Third party imports
@@ -16,9 +16,11 @@ from timeclock_schema.models import BusinessHours, Employee, Fingerprint, Group,
 from timeclock_schema.shifts import EmployeeState
 
 # First party imports
+from timeclock_system.afis import AfisAnswer
 from timeclock_system.clock import Approval, Clock, HoursSummary, NewEmployee, OverrideGrant
 from timeclock_system.registration import PRESSES, WINDOW, Done, Failure, OtherPrint, OtherRef, Press, TooSimilar
 from timeclock_system.scanner import (
+  AfisAnswered,
   Captured,
   EnrollFailed,
   FingerStatus,
@@ -2404,3 +2406,17 @@ async def test_a_failing_scan_log_still_opens_the_menu(kiosk: Kiosk, monkeypatch
   await kiosk.ctl.punch(PunchKind.CLOCK_IN)
   assert [p.kind for p in kiosk.store.punches(ANN)] == [PunchKind.CLOCK_IN]
   assert outcomes(kiosk) == []
+
+
+async def test_an_afis_answer_reaches_the_scan_log(kiosk: Kiosk, monkeypatch: pytest.MonkeyPatch) -> None:
+  got: list[tuple[UUID, AfisAnswer]] = []
+
+  async def record_afis(scan_id: UUID, afis: AfisAnswer) -> None:
+    got.append((scan_id, afis))
+
+  monkeypatch.setattr(kiosk.clock, "record_afis", record_afis)
+  before = kiosk.ctl.screen
+  scan_id, answer = uuid4(), AfisAnswer(ScanResult.TOO_WEAK, None, None, (), 12)
+  await kiosk.ctl.on_scanner_event(AfisAnswered(scan_id, answer))
+  assert got == [(scan_id, answer)]
+  assert kiosk.ctl.screen is before  # no UI change

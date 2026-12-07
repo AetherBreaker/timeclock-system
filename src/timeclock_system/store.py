@@ -8,14 +8,16 @@ a refused number) are hidden from `punches`, `corrections` and `fingerprints`, s
 """
 
 # Standard library imports
+import json
 import logging
 import sqlite3
 import threading
-from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Literal
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Final, Literal
 from uuid import UUID
 
 # Third party imports
+import pydantic_core
 from pydantic import SecretBytes, ValidationError
 from timeclock_schema.base import REVEAL, TimeclockModel
 from timeclock_schema.models import (
@@ -47,6 +49,8 @@ logger = logging.getLogger(__name__)
 Origin = Literal["local", "peer", "db"]
 """Where a row came from: recorded here, received over the LAN, or read from the database."""
 MirrorTable = Literal["employees", "groups", "rules", "business_hours"]
+AFIS_GRACE: Final = timedelta(seconds=120)
+"""How long a scan stored under `old` waits for its SourceAFIS answer before it's pushed without one."""
 
 _MODELS: dict[str, type[TimeclockModel]] = {
   "employees": Employee,
@@ -119,11 +123,15 @@ END;
 CREATE TABLE IF NOT EXISTS fingerprint_removals (id TEXT PRIMARY KEY, replaced_by TEXT);
 -- The change log's unpushed rows; a pushed row is deleted.
 CREATE TABLE IF NOT EXISTS fingerprint_changes (id TEXT PRIMARY KEY, employee_id INTEGER NOT NULL, json TEXT NOT NULL);
--- The scan log: `settled` is 0 while a matched scan waits for its outcome. Bytes live in the BLOBs, never in the JSON.
--- A pushed row is deleted.
+-- The scan log: `settled` is 0 while a matched scan waits for its outcome, `afis_pending` 1 while it waits for its
+-- SourceAFIS answer (under `old`). Bytes live in the BLOBs, never in the JSON. A pushed row is deleted. An older store
+-- gains `afis_pending` in `__init__`.
 CREATE TABLE IF NOT EXISTS fingerprint_scans (
-  id TEXT PRIMARY KEY, at TEXT NOT NULL, settled INTEGER NOT NULL, json TEXT NOT NULL, probe BLOB, image BLOB
+  id TEXT PRIMARY KEY, at TEXT NOT NULL, settled INTEGER NOT NULL, json TEXT NOT NULL, probe BLOB, image BLOB,
+  afis_pending INTEGER NOT NULL DEFAULT 0
 );
+-- SourceAFIS answers that arrived before their scan row: `insert_scan` merges and deletes one; `at` is when it was parked.
+CREATE TABLE IF NOT EXISTS scan_afis_early (id TEXT PRIMARY KEY, at TEXT NOT NULL, json TEXT NOT NULL);
 -- The push reads settled scans oldest first; this keeps it from sorting every row's blobs.
 CREATE INDEX IF NOT EXISTS fingerprint_scans_settled_at ON fingerprint_scans (settled, at);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -133,6 +141,9 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 # A pending employee's id: rows not made here are hidden, and records made here wait for it (module docstring).
 _VISIBLE = "(origin = 'local' OR employee_id NOT IN (SELECT id FROM pending_employees))"
 _HELD = "employee_id NOT IN (SELECT id FROM pending_employees)"
+
+
+_BLOBS: Final = {"probe", "image"}  # a scan's bytes, kept in BLOB columns and never in its JSON
 
 
 def _dump(model: TimeclockModel) -> str:
@@ -164,6 +175,11 @@ class LocalStore:
       self._conn.execute("PRAGMA journal_mode=WAL")
       self._conn.execute("PRAGMA foreign_keys=OFF")
       self._conn.executescript(_SCHEMA)
+      if "afis_pending" not in {row[1] for row in self._conn.execute("PRAGMA table_info(fingerprint_scans)")}:
+        with self._conn:
+          self._conn.execute("ALTER TABLE fingerprint_scans ADD COLUMN afis_pending INTEGER NOT NULL DEFAULT 0")
+      with self._conn:  # a parked answer past the grace belongs to a scan that was never stored (a restart mid-scan)
+        self._conn.execute("DELETE FROM scan_afis_early WHERE at < ?", (_iso(datetime.now(UTC) - AFIS_GRACE),))
       # A renamed field once left old rows unreadable and every clock crashed at startup (2026-10-28).
       for table, model, where in _COPIED:
         rows = self._conn.execute(f"SELECT json FROM {table} WHERE {where}").fetchall()
@@ -645,20 +661,48 @@ class LocalStore:
 
   # -- scan log -----------------------------------------------------------------------------------------------------
 
-  def insert_scan(self, s: FingerprintScan, *, settled: bool) -> None:
-    """Queue a scan for the push; an open one (`settled` false) waits for `settle_scan`."""
+  def insert_scan(self, s: FingerprintScan, *, settled: bool, afis_pending: bool = False) -> None:
+    """Queue a scan for the push; an open one (`settled` false) waits for `settle_scan`.
+
+    A pending one (`afis_pending`) also waits for `attach_afis`, or for `AFIS_GRACE`; an answer parked for it is merged
+    in now.
+    """
     # The raw bytes stay inline, never in a named local: a failed insert's traceback renders its frame's locals.
+    text = s.model_dump_json(context=REVEAL, exclude=_BLOBS)
     with self._lock, self._conn:
+      parked = self._conn.execute("SELECT json FROM scan_afis_early WHERE id = ?", (str(s.id),)).fetchone()
+      if parked is not None:
+        text = FingerprintScan.model_validate({**json.loads(text), **json.loads(parked[0])}).model_dump_json(
+          context=REVEAL, exclude=_BLOBS
+        )
+        self._conn.execute("DELETE FROM scan_afis_early WHERE id = ?", (str(s.id),))
       self._conn.execute(
-        "INSERT OR IGNORE INTO fingerprint_scans (id, at, settled, json, probe, image) VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO fingerprint_scans (id, at, settled, json, probe, image, afis_pending) VALUES (?, ?, ?, ?, ?, ?, ?)",
         (
           str(s.id),
           _iso(s.at),
           int(settled),
-          s.model_dump_json(context=REVEAL, exclude={"probe", "image"}),
+          text,
           None if s.probe is None else s.probe.get_secret_value(),
           None if s.image is None else s.image.get_secret_value(),
+          int(afis_pending and parked is None),
         ),
+      )
+
+  def attach_afis(self, scan_id: UUID, update: Mapping[str, object]) -> None:
+    """Add SourceAFIS's answer (`FingerprintScan` fields) to a stored scan and release it, or park it for `insert_scan`."""
+    text = pydantic_core.to_json(update).decode()
+    with self._lock, self._conn:
+      row = self._conn.execute("SELECT json FROM fingerprint_scans WHERE id = ?", (str(scan_id),)).fetchone()
+      if row is None:
+        self._conn.execute(
+          "INSERT OR REPLACE INTO scan_afis_early (id, at, json) VALUES (?, ?, ?)", (str(scan_id), _iso(datetime.now(UTC)), text)
+        )
+        return
+      patched = FingerprintScan.model_validate({**json.loads(row[0]), **json.loads(text)})
+      self._conn.execute(
+        "UPDATE fingerprint_scans SET afis_pending = 0, json = ? WHERE id = ?",
+        (patched.model_dump_json(context=REVEAL, exclude=_BLOBS), str(scan_id)),
       )
 
   def settle_scan(self, scan_id: UUID, outcome: ScanOutcome, punch_id: UUID | None = None) -> None:
@@ -670,7 +714,7 @@ class LocalStore:
       settled = FingerprintScan.model_validate_json(row[0]).model_copy(update={"outcome": outcome, "punch_id": punch_id})
       self._conn.execute(
         "UPDATE fingerprint_scans SET settled = 1, json = ? WHERE id = ?",
-        (settled.model_dump_json(context=REVEAL, exclude={"probe", "image"}), str(scan_id)),
+        (settled.model_dump_json(context=REVEAL, exclude=_BLOBS), str(scan_id)),
       )
 
   def settle_open_scans(self) -> None:
@@ -678,13 +722,15 @@ class LocalStore:
     with self._lock, self._conn:
       self._conn.execute("UPDATE fingerprint_scans SET settled = 1 WHERE settled = 0")
 
-  def unsynced_scans(self, limit: int = 50) -> list[FingerprintScan]:
-    """Return up to `limit` settled scans not yet pushed, oldest first."""
+  def unsynced_scans(self, limit: int = 50, now: datetime | None = None) -> list[FingerprintScan]:
+    """Return up to `limit` settled scans not yet pushed, oldest first; one waiting for SourceAFIS only after `AFIS_GRACE`."""
     # Blobs are fetched per row after the JSON parses and wrapped at the fetch, so no frame that can fail holds raw bytes.
+    cutoff = _iso((now or datetime.now(UTC)) - AFIS_GRACE)
     scans: list[FingerprintScan] = []
     with self._lock:
       ids_json = self._conn.execute(
-        "SELECT id, json FROM fingerprint_scans WHERE settled = 1 ORDER BY at, rowid LIMIT ?", (limit,)
+        "SELECT id, json FROM fingerprint_scans WHERE settled = 1 AND (afis_pending = 0 OR at < ?) ORDER BY at, rowid LIMIT ?",
+        (cutoff, limit),
       ).fetchall()
       for scan_id, scan_json in ids_json:
         scan = FingerprintScan.model_validate_json(scan_json)

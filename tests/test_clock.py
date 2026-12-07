@@ -24,16 +24,18 @@ from timeclock_schema.enums import (
   EmployeeRole,
   Finger,
   FingerprintChangeAction,
+  FingerprintMatcher,
+  MatcherName,
   PunchKind,
   RuleAction,
   ScanOutcome,
   ScanResult,
 )
-from timeclock_schema.models import AfisPrint, Employee, Fingerprint, Punch, PunchCorrection, RuleRow, Settings
+from timeclock_schema.models import AfisPrint, Employee, Fingerprint, FingerprintScan, Punch, PunchCorrection, RuleRow, Settings
 from timeclock_schema.shifts import EmployeeState
 
 # First party imports
-from timeclock_system.afis import SCAN_DPI
+from timeclock_system.afis import SCAN_DPI, AfisAnswer, AfisScored, ScanImage
 from timeclock_system.clock import (
   Approval,
   Clock,
@@ -45,7 +47,7 @@ from timeclock_system.clock import (
   normalize_phone,
 )
 from timeclock_system.matching import GalleryPrint
-from timeclock_system.scanner import ScanImage, ScanReport, ScoredPrint
+from timeclock_system.scanner import ScanReport, ScoredPrint
 from timeclock_system.store import LocalStore
 
 if TYPE_CHECKING:
@@ -790,6 +792,95 @@ async def test_record_scan_drops_the_image_when_switched_off(env: Env) -> None:
   assert (dropped.image, dropped.image_width, dropped.image_height) == (None, None, None)
   assert dropped.probe is not None
   assert dropped.probe.get_secret_value() == b"probe"
+
+
+AFIS_BEST = AfisScored(uuid4(), 1, Finger.LEFT_INDEX, 52.5)
+AFIS_OTHER = AfisScored(uuid4(), 2, Finger.RIGHT_THUMB, 12.25)
+ANSWER = AfisAnswer(ScanResult.MATCHED, AFIS_BEST, AFIS_OTHER, ((AFIS_BEST.print_id, 52.5), (AFIS_OTHER.print_id, 12.25)), 37)
+
+
+def assert_afis_fields(row: FingerprintScan) -> None:
+  assert (row.afis_best_fingerprint_id, row.afis_best_employee_id, row.afis_best_finger, row.afis_best_score) == (
+    AFIS_BEST.print_id,
+    1,
+    Finger.LEFT_INDEX,
+    52.5,
+  )
+  assert (row.afis_other_fingerprint_id, row.afis_other_employee_id, row.afis_other_finger, row.afis_other_score) == (
+    AFIS_OTHER.print_id,
+    2,
+    Finger.RIGHT_THUMB,
+    12.25,
+  )
+  assert row.afis_scores == dict(ANSWER.scores)
+  assert (row.afis_result, row.afis_ms) == (ScanResult.MATCHED, 37)
+
+
+async def test_record_scan_writes_both_matchers(env: Env) -> None:
+  report = dataclasses.replace(
+    scan_report(ScanResult.NO_MATCH),
+    old_result=ScanResult.MATCHED,
+    afis=dataclasses.replace(ANSWER, result=ScanResult.TOO_WEAK),
+    setting=FingerprintMatcher.SOURCEAFIS,
+  )
+  assert await env.clock.record_scan(report) == report.scan_id
+  [row] = env.store.unsynced_scans(now=T)
+  assert (row.id, row.result, row.old_result, row.afis_result) == (
+    report.scan_id,
+    ScanResult.NO_MATCH,
+    ScanResult.MATCHED,
+    ScanResult.TOO_WEAK,
+  )
+  assert (row.matcher_setting, row.decided_by) == (FingerprintMatcher.SOURCEAFIS, None)
+  assert row.afis_best_score == 52.5  # noqa: PLR2004
+
+
+def old_position_report() -> ScanReport:
+  return dataclasses.replace(
+    scan_report(ScanResult.NO_MATCH), old_result=ScanResult.NO_MATCH, setting=FingerprintMatcher.OLD, decided_by=None
+  )
+
+
+async def test_afis_answer_before_the_row_is_stored(env: Env) -> None:
+  report = old_position_report()
+  await env.clock.record_afis(report.scan_id, ANSWER)
+  await env.clock.record_scan(report)
+  [row] = env.store.unsynced_scans(now=T)
+  assert (row.id, row.matcher_setting) == (report.scan_id, FingerprintMatcher.OLD)
+  assert_afis_fields(row)
+
+
+async def test_afis_answer_after_the_row_is_stored(env: Env) -> None:
+  report = old_position_report()
+  await env.clock.record_scan(report)
+  assert env.store.unsynced_scans(now=T) == []  # waits for its SourceAFIS answer
+  wakes: list[None] = []
+  env.clock.add_scan_listener(lambda: wakes.append(None))
+  await env.clock.record_afis(report.scan_id, ANSWER)
+  assert wakes == [None]  # the push hears the row is ready
+  [row] = env.store.unsynced_scans(now=T)
+  assert_afis_fields(row)
+
+
+async def test_an_old_position_scan_without_an_image_waits_for_nothing(env: Env) -> None:
+  # Review Focus 1: no image, so no answer is coming.
+  report = dataclasses.replace(old_position_report(), image=None)
+  await env.clock.record_scan(report)
+  [row] = env.store.unsynced_scans(now=T)
+  assert (row.afis_result, row.afis_scores, row.afis_ms) == (None, {}, None)
+
+
+async def test_a_matched_scan_records_who_decided(env: Env) -> None:
+  report = dataclasses.replace(
+    scan_report(), old_result=ScanResult.MATCHED, setting=FingerprintMatcher.OLD, decided_by=MatcherName.OLD
+  )
+  scan_id = await env.clock.record_scan(report)
+  assert scan_id is not None
+  await env.clock.record_afis(scan_id, ANSWER)
+  await env.clock.settle_scan(scan_id, ScanOutcome.PUNCHED)
+  [row] = env.store.unsynced_scans(now=T)
+  assert (row.decided_by, row.outcome) == (MatcherName.OLD, ScanOutcome.PUNCHED)
+  assert_afis_fields(row)
 
 
 async def test_load_settles_leftover_scans(env: Env) -> None:

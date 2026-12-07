@@ -122,19 +122,27 @@ _INSERT_FINGERPRINT_CHANGE: Final = (
   "VALUES (%(id)s, %(employee_id)s, %(finger)s, %(action)s, %(approved_by)s, %(pin_only)s, %(at)s, %(instance_id)s) "
   "ON CONFLICT (id) DO NOTHING"
 )
-# Every column the clock role may insert; `scores` goes in as jsonb.
+# Every column the clock role may insert; `scores` and `afis_scores` go in as jsonb.
 _INSERT_SCAN: Final = (
   "INSERT INTO fingerprint_scans (id, at, instance_id, result, best_fingerprint_id, best_employee_id, best_finger, "
   "best_score, other_fingerprint_id, other_employee_id, other_finger, other_score, scores, margin, outcome, punch_id, "
-  "retry_message, probe, image, image_width, image_height) "
+  "retry_message, probe, image, image_width, image_height, old_result, afis_best_fingerprint_id, afis_best_employee_id, "
+  "afis_best_finger, afis_best_score, afis_other_fingerprint_id, afis_other_employee_id, afis_other_finger, "
+  "afis_other_score, afis_scores, afis_result, afis_ms, matcher_setting, decided_by) "
   "VALUES (%(id)s, %(at)s, %(instance_id)s, %(result)s::scan_result, %(best_fingerprint_id)s, %(best_employee_id)s, "
   "%(best_finger)s::finger, %(best_score)s, %(other_fingerprint_id)s, %(other_employee_id)s, %(other_finger)s::finger, "
   "%(other_score)s, %(scores)s, %(margin)s, %(outcome)s::scan_outcome, %(punch_id)s, %(retry_message)s, %(probe)s, "
-  "%(image)s, %(image_width)s, %(image_height)s) ON CONFLICT (id) DO NOTHING"
+  "%(image)s, %(image_width)s, %(image_height)s, %(old_result)s::scan_result, %(afis_best_fingerprint_id)s, "
+  "%(afis_best_employee_id)s, %(afis_best_finger)s::finger, %(afis_best_score)s, %(afis_other_fingerprint_id)s, "
+  "%(afis_other_employee_id)s, %(afis_other_finger)s::finger, %(afis_other_score)s, %(afis_scores)s, "
+  "%(afis_result)s::scan_result, %(afis_ms)s, %(matcher_setting)s::fingerprint_matcher, %(decided_by)s::matcher_name) "
+  "ON CONFLICT (id) DO NOTHING"
 )
 _SCAN_COLUMNS: Final[set[str]] = {
   "id", "at", "instance_id", "best_fingerprint_id", "best_employee_id", "best_score", "other_fingerprint_id",
   "other_employee_id", "other_score", "margin", "punch_id", "retry_message", "image_width", "image_height",
+  "afis_best_fingerprint_id", "afis_best_employee_id", "afis_best_score", "afis_other_fingerprint_id",
+  "afis_other_employee_id", "afis_other_score", "afis_ms",
 }  # fmt: skip
 
 _BACKOFF_START, _BACKOFF_MAX = 1.0, 60.0
@@ -442,7 +450,7 @@ class DatabaseSync:
         continue
       await asyncio.to_thread(self._store.mark_bypass_synced, b.id)
     # Last: scan rows have no foreign keys, so none waits on another record, and a backlog can't delay a punch.
-    scans = await asyncio.to_thread(self._store.unsynced_scans, _SCAN_BATCH)
+    scans = await asyncio.to_thread(self._store.unsynced_scans, _SCAN_BATCH, self._now())
     for scan in scans:
       try:
         await conn.execute(
@@ -454,6 +462,13 @@ class DatabaseSync:
             "best_finger": scan.best_finger and scan.best_finger.value,
             "other_finger": scan.other_finger and scan.other_finger.value,
             "scores": Jsonb({str(print_id): score for print_id, score in scan.scores.items()}),
+            "old_result": scan.old_result and scan.old_result.value,
+            "afis_best_finger": scan.afis_best_finger and scan.afis_best_finger.value,
+            "afis_other_finger": scan.afis_other_finger and scan.afis_other_finger.value,
+            "afis_scores": Jsonb({str(print_id): score for print_id, score in scan.afis_scores.items()}),
+            "afis_result": scan.afis_result and scan.afis_result.value,
+            "matcher_setting": scan.matcher_setting and scan.matcher_setting.value,
+            "decided_by": scan.decided_by and scan.decided_by.value,
             "probe": None if scan.probe is None else scan.probe.get_secret_value(),
             "image": None if scan.image is None else scan.image.get_secret_value(),
           },

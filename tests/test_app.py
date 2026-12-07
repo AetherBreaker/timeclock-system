@@ -10,12 +10,12 @@ from zoneinfo import ZoneInfo
 # Third party imports
 import pytest
 import uvicorn
-from timeclock_schema.enums import ScanResult
+from timeclock_schema.enums import FingerprintMatcher, ScanResult
 from timeclock_schema.models import Settings
 
 # First party imports
 from timeclock_system.clock import Clock
-from timeclock_system.scanner import ScanReport
+from timeclock_system.scanner import MatchRules, ScanReport
 from timeclock_system.store import LocalStore
 
 if TYPE_CHECKING:
@@ -27,6 +27,8 @@ NY = ZoneInfo("America/New_York")
 NEW_MARGIN = 7
 NEW_MIN_SCORE = 50
 NEW_BAR = 33
+NEW_AFIS_MIN = 35.5
+NEW_AFIS_MARGIN = 4.0
 
 
 class FakeReader:
@@ -40,13 +42,17 @@ class FailingClock(Clock):
 
 
 class FakeScanner:
-  """Records the gallery, margin, minimum score and resemblance bar the app hands over; every other call does nothing."""
+  """Records the galleries, match rules and resemblance bar the app hands over; every other call does nothing."""
 
   def __init__(self, *_args: object, **_kwargs: object) -> None:
-    self.galleries: list[tuple[object, int, int, int]] = []
+    self.galleries: list[tuple[object, object, MatchRules, int]] = []
 
-  def set_gallery(self, prints: object, margin: int, min_score: int, resemblance_bar: int) -> None:
-    self.galleries.append((prints, margin, min_score, resemblance_bar))
+  def set_gallery(self, prints: object, afis: object, rules: MatchRules, resemblance_bar: int) -> None:
+    self.galleries.append((prints, afis, rules, resemblance_bar))
+
+  def rules_and_bar(self) -> tuple[int, int, FingerprintMatcher, float, float, int]:
+    _, _, r, bar = self.galleries[-1]
+    return r.margin, r.min_score, r.matcher, r.afis_min_score, r.afis_margin, bar
 
   def __getattr__(self, _name: str) -> Callable[..., None]:
     return lambda *_a, **_k: None
@@ -166,13 +172,28 @@ async def test_a_settings_change_reaches_the_scanner_margin_minimum_and_bar(wire
   await invoke_like_nicegui(startup)
   scanner, clock = wired_scanner["scanner"], wired_scanner["clock"]
   d = Settings()
-  assert scanner.galleries[-1][1:] == (d.fingerprint_match_margin, d.fingerprint_match_min_score, d.registration_resemblance_bar)
+  assert scanner.rules_and_bar() == (
+    d.fingerprint_match_margin,
+    d.fingerprint_match_min_score,
+    FingerprintMatcher.OLD,
+    d.afis_match_min_score,
+    d.afis_match_margin,
+    d.registration_resemblance_bar,
+  )
+  assert scanner.galleries[-1][1] == []  # no SourceAFIS prints yet
   clock._store.set_settings(
-    Settings(fingerprint_match_margin=NEW_MARGIN, fingerprint_match_min_score=NEW_MIN_SCORE, registration_resemblance_bar=NEW_BAR)
+    Settings(
+      fingerprint_match_margin=NEW_MARGIN,
+      fingerprint_match_min_score=NEW_MIN_SCORE,
+      registration_resemblance_bar=NEW_BAR,
+      fingerprint_matcher=FingerprintMatcher.SOURCEAFIS,
+      afis_match_min_score=NEW_AFIS_MIN,
+      afis_match_margin=NEW_AFIS_MARGIN,
+    )
   )
   clock.notify_changed({"settings"})
   await invoke_like_nicegui(lambda: None)  # the gallery refresh is a task
-  assert scanner.galleries[-1][1:] == (NEW_MARGIN, NEW_MIN_SCORE, NEW_BAR)
+  assert scanner.rules_and_bar() == (NEW_MARGIN, NEW_MIN_SCORE, FingerprintMatcher.SOURCEAFIS, NEW_AFIS_MIN, NEW_AFIS_MARGIN, NEW_BAR)
 
 
 async def test_a_slow_gallery_read_never_puts_older_settings_back(
@@ -197,7 +218,7 @@ async def test_a_slow_gallery_read_never_puts_older_settings_back(
   await invoke_like_nicegui(lambda: None)
   release.set()
   await invoke_like_nicegui(lambda: None)
-  assert scanner.galleries[-1][1:3] == (NEW_MARGIN, NEW_MIN_SCORE)
+  assert scanner.rules_and_bar()[:2] == (NEW_MARGIN, NEW_MIN_SCORE)
 
 
 async def test_a_correction_refreshes_the_gallery(wired_scanner: dict[str, Any]) -> None:

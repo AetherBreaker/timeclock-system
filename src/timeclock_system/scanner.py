@@ -13,36 +13,29 @@ so a `ScoringSession` method is never called under `_lock`. Every pause waits on
 import logging
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Literal, Protocol
-from uuid import UUID  # noqa: TC003  # the dataclass annotation is evaluated at runtime
+from uuid import UUID, uuid4
 
 # Third party imports
 from aeth_ext.errors import alert
-from timeclock_schema.enums import Finger, ScanResult  # the dataclass annotations are evaluated at runtime
+from timeclock_schema.enums import Finger, FingerprintMatcher, MatcherName, ScanResult  # dataclass annotations, evaluated at runtime
 
 # First party imports
+from timeclock_system.afis import AfisAnswer, AfisGalleryPrint, ScanImage, decide_afis
 from timeclock_system.matching import FAILURE_LIMIT, CancelToken, GalleryPrint, ScoringSession
 from timeclock_system.registration import OtherRef, Press
 
 if TYPE_CHECKING:
   # Standard library imports
-  from collections.abc import Callable, Sequence
+  from collections.abc import Callable, Sequence, Set as AbstractSet
 
   # First party imports
+  from timeclock_system.afis import AfisScorer
   from timeclock_system.matching import Matching
 
 LOGGER = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class ScanImage:
-  """The raw image of one capture."""
-
-  data: bytes = field(repr=False)  # R15: biometric, like a template
-  width: int
-  height: int
 
 
 @dataclass(frozen=True)
@@ -70,9 +63,11 @@ class ScoredPrint:
 
 @dataclass(frozen=True)
 class ScanReport:
-  """What one identify found and how it was decided.
+  """What one identify found and how it was decided (spec §4.4).
 
-  `best` is libfprint's match if any, else the top score; `other` is the top-scoring print of anyone but `best`'s employee.
+  `result` is the decision. `best`, `other`, `scores` and `margin` are the old matcher's: `best` is libfprint's match if
+  any, else the top score; `other` is the top-scoring print of anyone but `best`'s employee. `afis` is SourceAFIS's answer;
+  None on a retry and under `old`, which posts it after the decision (`AfisAnswered`).
   """
 
   result: ScanResult
@@ -83,6 +78,11 @@ class ScanReport:
   probe: bytes | None = field(default=None, repr=False)  # R15
   image: ScanImage | None = None
   retry_message: str | None = None
+  scan_id: UUID = field(default_factory=uuid4)  # the scan log row's id, which a late `AfisAnswered` names
+  old_result: ScanResult | None = None
+  afis: AfisAnswer | None = None
+  setting: FingerprintMatcher | None = None
+  decided_by: MatcherName | None = None
 
 
 @dataclass(frozen=True)
@@ -168,8 +168,27 @@ class Merged:
   template: bytes = field(repr=False)  # R15
 
 
+@dataclass(frozen=True)
+class AfisAnswered:
+  """Under `old`, SourceAFIS's answer for the scan `scan_id`, posted after its decision; it changes nothing on screen."""
+
+  scan_id: UUID
+  afis: AfisAnswer
+
+
 type ScannerEvent = (
-  Matched | NoMatch | Retry | FingerStatus | ReaderPaused | EnrollFailed | RegisterGallery | Captured | Pressed | PressRetry | Merged
+  Matched
+  | NoMatch
+  | Retry
+  | FingerStatus
+  | ReaderPaused
+  | EnrollFailed
+  | RegisterGallery
+  | Captured
+  | Pressed
+  | PressRetry
+  | Merged
+  | AfisAnswered
 )
 
 
@@ -239,6 +258,17 @@ class Reader(Protocol):
 
 
 @dataclass(frozen=True)
+class MatchRules:
+  """Each matcher's rules from the settings, and which decides (spec §4.2, §4.3)."""
+
+  margin: int
+  min_score: int
+  matcher: FingerprintMatcher
+  afis_min_score: float
+  afis_margin: float
+
+
+@dataclass(frozen=True)
 class ScannerTimings:
   """Pauses and timeouts in seconds (§6.2, R40.2)."""
 
@@ -253,7 +283,7 @@ class ScannerTimings:
 
 
 def _decide(capture: Capture, gallery: Sequence[GalleryPrint], margin: int, min_score: int) -> Matched | NoMatch:
-  """Turn a capture into the event to post: a reader match, refused when weak or close.
+  """The old matcher's answer for a capture: a reader match, refused when weak or close.
 
   A match must score at least `min_score` (40 or less: the reader's own threshold decides), then beat every other
   person's best print by `margin` (0: no rule).
@@ -280,6 +310,29 @@ def _decide(capture: Capture, gallery: Sequence[GalleryPrint], margin: int, min_
   return NoMatch(scan)
 
 
+def choose(
+  old: ScanReport, afis: AfisAnswer, setting: FingerprintMatcher, covered: AbstractSet[UUID]
+) -> tuple[ScanResult, MatcherName | None, UUID | None, int | None]:
+  """The spec's §4.2 table: the decision, who decided, and the chosen print and employee (None unless matched).
+
+  Under `sourceafis` an old match of a covered print never counts: SourceAFIS scored that finger and didn't accept it, so
+  the old matcher's word there is the wrong-person risk the switch removes.
+  """
+  if setting is FingerprintMatcher.OLD:
+    if old.result is ScanResult.MATCHED and old.best is not None:
+      return ScanResult.MATCHED, MatcherName.OLD, old.best.print_id, old.best.employee_id
+    return old.result, None, None, None
+  if afis.result is ScanResult.MATCHED and afis.best is not None:
+    return ScanResult.MATCHED, MatcherName.SOURCEAFIS, afis.best.print_id, afis.best.employee_id
+  if (
+    old.result is ScanResult.MATCHED
+    and old.best is not None
+    and (setting is FingerprintMatcher.SOURCEAFIS_ANY or old.best.print_id not in covered)
+  ):
+    return ScanResult.MATCHED, MatcherName.OLD, old.best.print_id, old.best.employee_id
+  return afis.result or ScanResult.NO_MATCH, None, None, None
+
+
 class Scanner:
   """Owns the reader on a daemon thread; `post` is called on that thread."""
 
@@ -289,13 +342,18 @@ class Scanner:
     post: Callable[[ScannerEvent], None],
     *,
     matching: Matching,
+    afis: AfisScorer,
     timings: ScannerTimings = ScannerTimings(),  # noqa: B008  # frozen, so sharing the default is safe
     monotonic: Callable[[], float] = time.monotonic,
   ) -> None:
-    """Create a scanner in CLOSED mode; `start` launches the thread. `matching` scores a registration's presses."""
+    """Create a scanner in CLOSED mode; `start` launches the thread.
+
+    `matching` scores a registration's presses; `afis` scores each identify's image with SourceAFIS.
+    """
     self._reader = reader
     self._post = post
     self._matching = matching
+    self._afis = afis
     self._timings = timings
     self._monotonic = monotonic
     self._thread = threading.Thread(target=self._run, name="scanner", daemon=True)
@@ -316,8 +374,8 @@ class Scanner:
     self._registrant: int | None = None  # REGISTER's employee; None in every other mode
     self._merge: tuple[bytes, ...] | None = None  # a queued merge's presses
     self._gallery: tuple[GalleryPrint, ...] = ()
-    self._margin = 0
-    self._min_score = 0
+    self._afis_gallery: tuple[AfisGalleryPrint, ...] = ()
+    self._rules = MatchRules(0, 0, FingerprintMatcher.OLD, 0.0, 0.0)
     self._resemblance_bar = 0
     self._scoring: ScoringSession | None = None  # the REGISTER session's, until a mode change, merge or failure ends it
     self._outstanding = 0  # its captures not yet delivered
@@ -399,21 +457,28 @@ class Scanner:
     if scoring is not None:
       scoring.close()
 
-  def set_gallery(self, prints: Sequence[GalleryPrint], margin: int, min_score: int, resemblance_bar: int) -> None:
-    """Replace the gallery, restarting a running identify when its prints change; an equal gallery changes nothing (R6).
+  def set_gallery(
+    self, prints: Sequence[GalleryPrint], afis: Sequence[AfisGalleryPrint], rules: MatchRules, resemblance_bar: int
+  ) -> None:
+    """Replace both galleries, restarting a running identify when their prints change; equal ones change nothing (R6).
 
+    `afis` holds the covered prints of `prints`; its entries compare by print id and template identity, since every
+    refresh builds new entries around the clock's cached templates.
     Only an identify is restarted: a registration reads the gallery and `resemblance_bar` once as its session begins,
     and cancelling it would lose the user's presses.
-    A new `margin` or `min_score`, or a new order alone (every punch moves its employee first), applies from the next
-    call: none is worth starting the reader over for.
+    New `rules`, or a new order alone (every punch moves its employee first), apply from the next call: none is worth
+    starting the reader over for.
     """
-    gallery = tuple(prints)
+    gallery, afis_gallery = tuple(prints), tuple(afis)
+    afis_key = tuple((a.print_id, tuple(map(id, a.templates))) for a in afis_gallery)
     with self._lock:
-      self._margin, self._min_score, self._resemblance_bar = margin, min_score, resemblance_bar
-      if gallery == self._gallery:
+      self._rules, self._resemblance_bar = rules, resemblance_bar
+      # The held gallery keeps its templates alive, so their ids can't be reused by new ones.
+      held = tuple((a.print_id, tuple(map(id, a.templates))) for a in self._afis_gallery)
+      if gallery == self._gallery and afis_key == held:
         return
-      reordered = set(gallery) == set(self._gallery)
-      self._gallery = gallery
+      reordered = set(gallery) == set(self._gallery) and set(afis_key) == set(held)
+      self._gallery, self._afis_gallery = gallery, afis_gallery
       token = self._token if self._mode is ReaderMode.READY and not reordered else None
     if token is not None:
       token.cancel()
@@ -510,10 +575,9 @@ class Scanner:
 
   def _ready_once(self) -> None:
     # Split out of _loop only for C901.
-    result, posted = self._identify_once()
-    if not posted:
-      self._post(result)
+    result, early = self._identify_once()
     if isinstance(result, Retry):
+      self._post(result)
       self._wake.wait(self._timings.retry_pause)
       return
     self._backoff = self._timings.backoff_start
@@ -523,13 +587,13 @@ class Scanner:
     # read again. After an early result only stop ends it: a mode change then (registration after an admin's approving
     # finger) must not start reading while that finger may still rest.
     if self._held:
-      (self._stopped if posted else self._wake).wait(self._timings.finger_off_pause)
+      (self._stopped if early else self._wake).wait(self._timings.finger_off_pause)
 
   def _identify_once(self) -> tuple[Matched | NoMatch | Retry, bool]:
-    """The one matcher boundary (R36.3): the only `reader.identify` call, which version 2 replaces.
+    """The one matcher boundary (R36.3): the only `reader.identify` call, and both matchers' decision (spec §4.2).
 
-    Returns the result and whether it was already posted: libfprint reports a match while the finger is still down,
-    and it's posted then, so the screen acts before the lift.
+    Returns the result and whether it came early. A decision is posted here; a Retry is left to the caller. libfprint
+    reports a match while the finger is still down, and it's decided and posted then, so the screen acts before the lift.
 
     Raises:
       ScanCancelled: the mode changed or a merge was queued before the call, or its token was cancelled before a result.
@@ -539,13 +603,12 @@ class Scanner:
       if self._stopping or self._mode is not ReaderMode.READY or self._merge is not None:
         raise ScanCancelled
       self._token = token
-      gallery, margin, min_score = self._gallery, self._margin, self._min_score
+      gallery, afis, rules = self._gallery, self._afis_gallery, self._rules
 
     early: list[Matched | NoMatch] = []  # a list, not a nonlocal: pyright doesn't see a closure assign a local
 
     def on_result(capture: Capture) -> None:
-      early.append(_decide(capture, gallery, margin, min_score))
-      self._post(early[-1])
+      early.append(self._decide_and_post(capture, gallery, afis, rules))
 
     # The periodic re-arm bounds every identify, so a call that outlives it is hung (busy_seconds, §6.2).
     rearm = threading.Timer(self._timings.rearm_every, token.cancel)
@@ -554,7 +617,10 @@ class Scanner:
     try:
       capture = self._blocking(self._reader.identify, gallery, token, self._on_status, on_result)
     except RetryScan as e:
-      return Retry(str(e), ScanReport(ScanResult.RETRY, None, None, (), margin, retry_message=str(e))), False
+      report = ScanReport(
+        ScanResult.RETRY, None, None, (), rules.margin, retry_message=str(e), old_result=ScanResult.RETRY, setting=rules.matcher
+      )
+      return Retry(str(e), report), False
     except ScanCancelled:
       # A cancel after the result (a mode change, closing time, the re-arm) only stopped the wait for the lift.
       if not early:
@@ -568,7 +634,34 @@ class Scanner:
       if self._last_status not in {None, _NO_FINGER}:
         self._post(_NO_FINGER)  # a cancelled call may never report the lift
       self._last_status = None
-    return (early[-1], True) if early else (_decide(capture, gallery, margin, min_score), False)
+    return (early[-1], True) if early else (self._decide_and_post(capture, gallery, afis, rules), False)
+
+  def _decide_and_post(
+    self, capture: Capture, gallery: Sequence[GalleryPrint], afis: Sequence[AfisGalleryPrint], rules: MatchRules
+  ) -> Matched | NoMatch:
+    # Under `old` the old decision is posted before SourceAFIS runs, so it never waits on it; the answer follows as
+    # AfisAnswered, unless there's no image to answer for. Otherwise the decision waits for SourceAFIS (no time limit).
+    old = _decide(capture, gallery, rules.margin, rules.min_score)
+    assert old.scan is not None  # _decide always reports
+    scan = replace(old.scan, old_result=old.scan.result, setting=rules.matcher)
+    if rules.matcher is FingerprintMatcher.OLD:
+      decided = replace(old, scan=replace(scan, decided_by=MatcherName.OLD if isinstance(old, Matched) else None))
+      self._post(decided)
+      if capture.image is not None:
+        self._post(AfisAnswered(scan.scan_id, self._afis_answer(capture.image, afis, rules)))
+      return decided
+    answer = AfisAnswer(None, None, None, (), None) if capture.image is None else self._afis_answer(capture.image, afis, rules)
+    result, decided_by, print_id, employee_id = choose(scan, answer, rules.matcher, {a.print_id for a in afis})
+    scan = replace(scan, result=result, afis=answer, decided_by=decided_by)
+    event = NoMatch(scan) if print_id is None or employee_id is None else Matched(print_id, employee_id, scan)
+    self._post(event)
+    return event
+
+  def _afis_answer(self, image: ScanImage, afis: Sequence[AfisGalleryPrint], rules: MatchRules) -> AfisAnswer:
+    # Timed from extraction through scoring, in whole milliseconds.
+    start = self._monotonic()
+    scores = self._afis.score(image, afis)
+    return decide_afis(scores, afis, rules.afis_min_score, rules.afis_margin, round((self._monotonic() - start) * 1000))
 
   def _register_once(self, mode_changes: int) -> None:  # noqa: C901  # one press, read top to bottom
     # One capture of the REGISTER session that began at `mode_changes`; the session's first call posts RegisterGallery.
