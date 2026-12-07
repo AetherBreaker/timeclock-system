@@ -1006,17 +1006,23 @@ def test_a_minimum_of_zero_leaves_the_reader_in_charge(make: Callable[..., Harne
   assert scan_of(matched(make(FakeReader([cap(A, (A, 41), (B, 10))]), min_score=0).event(), A)).result is ScanResult.MATCHED
 
 
+def not_restarted(h: Harness) -> None:
+  """The running identify (scripted to end in BLOCK) wasn't cancelled: a restart would end it at once."""
+  with pytest.raises(queue.Empty):
+    h.reader.next_call("identify_end", timeout=0.3)
+
+
 def test_new_minimum_applies_without_restarting(make: Callable[..., Harness]) -> None:
-  weak = cap(A, (A, 44), (B, 10))
   holder: list[Harness] = []
   h = make(
-    FakeReader([Do(lambda: holder[0].scanner.set_gallery(GALLERY, AFIS_GALLERY, rules(MARGIN, 0), BAR)), weak, weak]),
-    ScannerTimings(finger_off_pause=0.01),
+    FakeReader(
+      [Do(lambda: holder[0].scanner.set_gallery(GALLERY, AFIS_GALLERY, rules(MARGIN, 0), BAR)), Early(cap(A, (A, 44), (B, 10))), BLOCK]
+    )
   )
   holder.append(h)
-  # The call running when the minimum changed finishes with the minimum it started with, so it wasn't restarted.
-  assert scan_of(no_match(h.event())).result is ScanResult.TOO_WEAK
+  # The running call decides with the new minimum, and wasn't restarted for it.
   assert scan_of(matched(h.event(), A)).result is ScanResult.MATCHED
+  not_restarted(h)
 
 
 def test_no_match_reports_the_best_print(make: Callable[..., Harness]) -> None:
@@ -1057,15 +1063,12 @@ def test_retry_posts_a_retry_report(make: Callable[..., Harness]) -> None:
 
 
 def test_new_margin_applies_without_restarting(make: Callable[..., Harness]) -> None:
-  close = cap(A, (A, 50), (B, 49))
   holder: list[Harness] = []
   h = make(
-    FakeReader([Do(lambda: holder[0].scanner.set_gallery(GALLERY, AFIS_GALLERY, rules(0, MIN_SCORE), BAR)), close, close]),
-    ScannerTimings(finger_off_pause=0.01),
+    FakeReader([Do(lambda: holder[0].scanner.set_gallery(GALLERY, AFIS_GALLERY, rules(0, MIN_SCORE), BAR)), cap(A, (A, 50), (B, 49))])
   )
   holder.append(h)
-  # The call running when the margin changed finishes with the margin it started with, so it wasn't restarted.
-  assert scan_of(no_match(h.event())).margin == MARGIN
+  # The call running when the margin changed decides with the new one.
   assert scan_of(matched(h.event(), A)).margin == 0
 
 
@@ -1237,3 +1240,16 @@ def test_afis_failure_under_sourceafis_counts_as_not_accepting(
   else:
     assert (matched(event, print_id).scan, scan.decided_by) == (scan, MatcherName.OLD)
   assert h.hooked.empty()
+
+
+def test_matcher_flip_applies_to_the_next_scan(make: Callable[..., Harness]) -> None:
+  # The owner flips back to `old` the moment there's trouble (spec §4.3): the scan in progress must not wait out the re-arm.
+  holder: list[Harness] = []
+  flip = Do(lambda: holder[0].scanner.set_gallery(GALLERY, AFIS_GALLERY, rules(MARGIN, MIN_SCORE, FingerprintMatcher.OLD), BAR))
+  # Under `sourceafis` this scan is refused (A is covered, SourceAFIS too weak); under `old` it matches A.
+  h = make(FakeReader([flip, Early(HIT_A), BLOCK]), matcher=FingerprintMatcher.SOURCEAFIS, afis=FakeAfisScorer({A: 30.0}))
+  holder.append(h)
+  scan = scan_of(matched(h.event(), A))
+  assert (scan.result, scan.setting, scan.decided_by, scan.afis) == (ScanResult.MATCHED, FingerprintMatcher.OLD, MatcherName.OLD, None)
+  assert h.answer().scan_id == scan.scan_id
+  not_restarted(h)

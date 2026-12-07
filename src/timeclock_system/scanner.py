@@ -466,8 +466,9 @@ class Scanner:
     refresh builds new entries around the clock's cached templates.
     Only an identify is restarted: a registration reads the gallery and `resemblance_bar` once as its session begins,
     and cancelling it would lose the user's presses.
-    New `rules`, or a new order alone (every punch moves its employee first), apply from the next call: none is worth
-    starting the reader over for.
+    New `rules` apply to the next decision, even in the running call: they only post-process its scores, so a matcher
+    flip (spec §4.3) takes effect at once. A new order alone (every punch moves its employee first) applies from the next
+    call: it isn't worth starting the reader over for.
     """
     gallery, afis_gallery = tuple(prints), tuple(afis)
     afis_key = tuple((a.print_id, tuple(map(id, a.templates))) for a in afis_gallery)
@@ -603,12 +604,12 @@ class Scanner:
       if self._stopping or self._mode is not ReaderMode.READY or self._merge is not None:
         raise ScanCancelled
       self._token = token
-      gallery, afis, rules = self._gallery, self._afis_gallery, self._rules
+      gallery, afis = self._gallery, self._afis_gallery
 
     early: list[Matched | NoMatch] = []  # a list, not a nonlocal: pyright doesn't see a closure assign a local
 
     def on_result(capture: Capture) -> None:
-      early.append(self._decide_and_post(capture, gallery, afis, rules))
+      early.append(self._decide_and_post(capture, gallery, afis))
 
     # The periodic re-arm bounds every identify, so a call that outlives it is hung (busy_seconds, §6.2).
     rearm = threading.Timer(self._timings.rearm_every, token.cancel)
@@ -617,6 +618,8 @@ class Scanner:
     try:
       capture = self._blocking(self._reader.identify, gallery, token, self._on_status, on_result)
     except RetryScan as e:
+      with self._lock:
+        rules = self._rules
       report = ScanReport(
         ScanResult.RETRY, None, None, (), rules.margin, retry_message=str(e), old_result=ScanResult.RETRY, setting=rules.matcher
       )
@@ -634,13 +637,15 @@ class Scanner:
       if self._last_status not in {None, _NO_FINGER}:
         self._post(_NO_FINGER)  # a cancelled call may never report the lift
       self._last_status = None
-    return (early[-1], True) if early else (self._decide_and_post(capture, gallery, afis, rules), False)
+    return (early[-1], True) if early else (self._decide_and_post(capture, gallery, afis), False)
 
-  def _decide_and_post(
-    self, capture: Capture, gallery: Sequence[GalleryPrint], afis: Sequence[AfisGalleryPrint], rules: MatchRules
-  ) -> Matched | NoMatch:
+  def _decide_and_post(self, capture: Capture, gallery: Sequence[GalleryPrint], afis: Sequence[AfisGalleryPrint]) -> Matched | NoMatch:
     # Under `old` the old decision is posted before SourceAFIS runs, so it never waits on it; the answer follows as
     # AfisAnswered, unless there's no image to answer for. Otherwise the decision waits for SourceAFIS (no time limit).
+    # The rules are read now, not at the call's start, so a flip (back to `old` in trouble) applies to the very next scan;
+    # the galleries stay the call's, as the ones its scores came from.
+    with self._lock:
+      rules = self._rules
     old = _decide(capture, gallery, rules.margin, rules.min_score)
     assert old.scan is not None  # _decide always reports
     scan = replace(old.scan, old_result=old.scan.result, setting=rules.matcher)
