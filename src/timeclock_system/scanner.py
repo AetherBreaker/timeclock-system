@@ -6,7 +6,8 @@ the change that ended its session (`post` never blocks); every other `post` is m
 presses are scored on its matcher threads (`ScoringSession`), whose callbacks take `_lock` inside the session's own lock:
 so a `ScoringSession` method is never called under `_lock`. Every pause waits on `_wake`, which a mode change, a merge or
 `stop` sets, so pauses end early; the one exception, the pause after an early result, waits on `_stopped` (see
-`_ready_once`). Every reader call runs on the thread.
+`_ready_once`). Every reader call runs on the thread. Under `old`, SourceAFIS scores on its own daemon thread (`afis`), one
+scan at a time, so it never holds the reader: see `_decide_and_post`.
 """
 
 # Standard library imports
@@ -67,7 +68,7 @@ class ScanReport:
 
   `result` is the decision. `best`, `other`, `scores` and `margin` are the old matcher's: `best` is libfprint's match if
   any, else the top score; `other` is the top-scoring print of anyone but `best`'s employee. `afis` is SourceAFIS's answer;
-  None on a retry and under `old`, which posts it after the decision (`AfisAnswered`).
+  None on a retry and under `old`, which posts it after the decision from the afis worker (`AfisAnswered`).
   """
 
   result: ScanResult
@@ -357,6 +358,8 @@ class Scanner:
     self._timings = timings
     self._monotonic = monotonic
     self._thread = threading.Thread(target=self._run, name="scanner", daemon=True)
+    self._afis_thread = threading.Thread(target=self._afis_loop, name="afis", daemon=True)
+    self._afis_wake = threading.Event()
     self._opened = False  # scanner thread only, like _backoff and _last_status
     self._last_status: FingerStatus | None = None  # the current call's last posted status; None once it ends
     self._held = False  # the last call ended with a finger still down: cut short before its lift
@@ -384,6 +387,9 @@ class Scanner:
     self._token: CancelToken | None = None
     self._busy_since: float | None = None
     self._stopping = False
+    # The afis worker's scan under `old` (scan id, image, AFIS gallery, rules), and whether one is queued or scoring.
+    self._afis_job: tuple[UUID, ScanImage, Sequence[AfisGalleryPrint], MatchRules] | None = None
+    self._afis_busy = False
 
   @property
   def mode(self) -> ReaderMode:
@@ -392,7 +398,8 @@ class Scanner:
       return self._mode
 
   def start(self) -> None:
-    """Launch the scanner thread."""
+    """Launch the afis worker, then the scanner thread, which hands it work."""
+    self._afis_thread.start()
     self._thread.start()
 
   def stop(self) -> None:
@@ -403,6 +410,7 @@ class Scanner:
       scoring = self._end_scoring()
     self._stopped.set()
     self._wake.set()
+    self._afis_wake.set()  # a hung SourceAFIS call keeps the worker, a daemon, until exit
     if token is not None:
       token.cancel()
     if scoring is not None:
@@ -640,8 +648,10 @@ class Scanner:
     return (early[-1], True) if early else (self._decide_and_post(capture, gallery, afis), False)
 
   def _decide_and_post(self, capture: Capture, gallery: Sequence[GalleryPrint], afis: Sequence[AfisGalleryPrint]) -> Matched | NoMatch:
-    # Under `old` the old decision is posted before SourceAFIS runs, so it never waits on it; the answer follows as
-    # AfisAnswered, unless there's no image to answer for. Otherwise the decision waits for SourceAFIS (no time limit).
+    # Under `old` the old decision is posted and SourceAFIS handed to the afis worker, so neither its time nor a hang holds
+    # the reader: the flip back to `old` must escape a SourceAFIS in trouble. A scan arriving while the worker is busy isn't
+    # scored; its no-result answer is posted at once so its row isn't held for the grace. No image: nothing to answer for.
+    # Otherwise the decision waits for SourceAFIS inline (no time limit), as it decides.
     # The rules are read now, not at the call's start, so a flip (back to `old` in trouble) applies to the very next scan;
     # the galleries stay the call's, as the ones its scores came from.
     with self._lock:
@@ -653,7 +663,14 @@ class Scanner:
       decided = replace(old, scan=replace(scan, decided_by=MatcherName.OLD if isinstance(old, Matched) else None))
       self._post(decided)
       if capture.image is not None:
-        self._post(AfisAnswered(scan.scan_id, self._afis_answer(scan.scan_id, capture.image, afis, rules)))
+        with self._lock:
+          skip, self._afis_busy = self._afis_busy, True
+          if not skip:
+            self._afis_job = (scan.scan_id, capture.image, afis, rules)
+        if skip:
+          self._post(AfisAnswered(scan.scan_id, AfisAnswer(None, None, None, (), None)))
+        else:
+          self._afis_wake.set()
       return decided
     answer = (
       AfisAnswer(None, None, None, (), None) if capture.image is None else self._afis_answer(scan.scan_id, capture.image, afis, rules)
@@ -664,9 +681,26 @@ class Scanner:
     self._post(event)
     return event
 
+  def _afis_loop(self) -> None:
+    # The afis worker: scores each queued scan under `old` and posts its answer, then takes the next.
+    while True:
+      self._afis_wake.wait()
+      with self._lock:
+        if self._stopping:
+          return
+        self._afis_wake.clear()
+        job, self._afis_job = self._afis_job, None
+      if job is None:
+        continue
+      scan_id, image, afis, rules = job
+      self._post(AfisAnswered(scan_id, self._afis_answer(scan_id, image, afis, rules)))
+      with self._lock:
+        self._afis_busy = False
+
   def _afis_answer(self, scan_id: UUID, image: ScanImage, afis: Sequence[AfisGalleryPrint], rules: MatchRules) -> AfisAnswer:
     # Timed from extraction through scoring, in whole milliseconds. A SourceAFIS failure is an answer with no result, as an
-    # unreadable image is: it must never end the scanner thread. BaseException, since pyo3's PanicException derives from it.
+    # unreadable image is: it must never end the scanner thread or the afis worker. BaseException, since pyo3's PanicException
+    # derives from it.
     start = self._monotonic()
     try:
       scores = self._afis.score(image, afis)
