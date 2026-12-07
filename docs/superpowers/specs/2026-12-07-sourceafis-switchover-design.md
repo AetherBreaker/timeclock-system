@@ -198,20 +198,27 @@ rebuilding the new print from the old one's scans would undo that.
    - it is at least `afis_refine_wait_days` old (7);
    - it still has its image.
 
-   The candidates are of two kinds:
-   - at most 6 qualifying scans from each 7-day period, evenly spaced through that period, which is how the replay drew
-     its pool;
-   - the scan images of the current version, when that version was built from scans.
+   The candidates are every qualifying scan, plus the scan images of the current version when that version was built
+   from scans.
 
    Registration presses are never candidates. Presses from one sitting agree strongly with each other, so they would
    keep winning, and a refined print has to replace them.
-2. **Selection.** This needs at least `afis_refine_scans` candidates (5); with fewer, the finger is left as it is.
-   Exactly 5 are all taken. Otherwise the pick is the replay's "agree" rule, as its analysis code does it:
-   - The agreement of two candidates is the higher of the two directions' SourceAFIS scores. A candidate's agreement
-     with itself is 0.
-   - The first pick is the candidate with the highest sum of agreement with all the others.
-   - Each next pick is the candidate with the highest sum of agreement with those already chosen, until 5 are chosen.
-   - Ties go to the earlier scan.
+2. **Selection.** Each of the 5 chosen scans comes from a different day *(owner)*. A day is the clock's local calendar
+   day. This captures some variety: skin, placement and conditions change from day to day.
+
+   - This needs candidates from at least `afis_refine_scans` different days (5). With fewer, the finger is left as it
+     is.
+   - The pick is the replay's "agree" rule, as its analysis code does it, plus the one-per-day condition:
+     - The agreement of two candidates is the higher of the two directions' SourceAFIS scores. A candidate's agreement
+       with itself is 0.
+     - The first pick is the candidate with the highest sum of agreement with all the others.
+     - Each next pick is the candidate with the highest sum of agreement with those already chosen, among candidates
+       from days not yet used. This repeats until 5 are chosen.
+     - Ties go to the earlier scan.
+
+   The replay drew at most 6 scans a week, and didn't require different days. The day rule takes over that cap's job of
+   spreading the picks, so the cap is dropped *(Claude's call)*. Because the replay never measured this rule, the
+   monitoring (§4.8) is what shows how it does.
 
    If the chosen set is the current version's, nothing changes.
 3. **Screening.** The candidate version is scored against every saved scan, still holding its image, whose punch stood
