@@ -2,9 +2,11 @@
 
 # Standard library imports
 import dataclasses
+import gzip
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -13,8 +15,10 @@ from zoneinfo import ZoneInfo
 import bcrypt
 import pytest
 from pydantic import BaseModel, SecretBytes, SecretStr
+from timeclock_afis import Matcher, Template
 from timeclock_schema import rules as schema_rules
 from timeclock_schema.enums import (
+  AfisPrintSource,
   BypassReason,
   CorrectionAction,
   EmployeeRole,
@@ -25,10 +29,11 @@ from timeclock_schema.enums import (
   ScanOutcome,
   ScanResult,
 )
-from timeclock_schema.models import Employee, Fingerprint, Punch, PunchCorrection, RuleRow, Settings
+from timeclock_schema.models import AfisPrint, Employee, Fingerprint, Punch, PunchCorrection, RuleRow, Settings
 from timeclock_schema.shifts import EmployeeState
 
 # First party imports
+from timeclock_system.afis import SCAN_DPI
 from timeclock_system.clock import (
   Approval,
   Clock,
@@ -46,7 +51,6 @@ from timeclock_system.store import LocalStore
 if TYPE_CHECKING:
   # Standard library imports
   from collections.abc import Iterator
-  from pathlib import Path
 
   # Third party imports
   from timeclock_schema.rules import RuleContext
@@ -812,3 +816,39 @@ async def test_load_survives_a_failing_scan_log(env: Env, monkeypatch: pytest.Mo
 
   monkeypatch.setattr(env.store, "settle_open_scans", broken)
   await env.clock.load()  # startup must not depend on the scan log
+
+
+async def test_afis_gallery_follows_prints_and_caches_templates(env: Env) -> None:
+  pixels = gzip.decompress((Path(__file__).parent / "fixtures" / "afis" / "ridges-0a.raw.gz").read_bytes())
+  template = Template.from_image(pixels, 384, 290, SCAN_DPI)
+  prints = [
+    Fingerprint(id=uuid4(), employee_id=n, finger=Finger.LEFT_INDEX, template=SecretBytes(b"t"), registered_at=T, instance_id="dev")
+    for n in (1, 2, 3)
+  ]
+  for f in prints:
+    env.store.insert_fingerprint(f, origin="db")
+  versions = {
+    f.employee_id: AfisPrint(
+      id=uuid4(),
+      fingerprint_id=f.id,
+      templates=(SecretBytes(template.to_bytes()),),
+      source=AfisPrintSource.REGISTRATION,
+      active=True,
+      built_at=T,
+      instance_id="dev",
+    )
+    for f in prints[:2]  # the third has none
+  }
+  for v in versions.values():
+    env.store.upsert_db_afis_print(v)
+  shown = [GalleryPrint(f.id, f.employee_id, b"t", f.finger) for f in (prints[2], prints[1], prints[0])]
+  shown.pop(1)  # employee 2 is left out of the gallery, as an excluded employee
+  first = await env.clock.afis_gallery(shown)
+  assert [g.employee_id for g in first] == [1]
+  assert first[0].print_id == prints[0].id
+  assert first[0].finger is Finger.LEFT_INDEX
+  assert Matcher(template).match(first[0].templates[0]) > 0
+  again = await env.clock.afis_gallery(shown)
+  assert again[0].templates[0] is first[0].templates[0]  # from the cache, not deserialized again
+  env.store.delete_afis_print(versions[1].id)
+  assert await env.clock.afis_gallery(shown) == []

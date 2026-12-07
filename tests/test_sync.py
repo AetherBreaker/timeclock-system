@@ -27,9 +27,9 @@ import pytest
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from pydantic import SecretBytes, SecretStr
-from timeclock_schema.enums import BypassReason, EmployeeRole, Finger, PunchKind, ScanResult
+from timeclock_schema.enums import AfisPrintSource, BypassReason, EmployeeRole, Finger, PunchKind, ScanResult
 from timeclock_schema.migrations import load_migrations
-from timeclock_schema.models import Employee, Fingerprint, FingerprintBypass, FingerprintScan, Punch
+from timeclock_schema.models import AfisPrint, AfisPrintImage, Employee, Fingerprint, FingerprintBypass, FingerprintScan, Punch
 from timeclock_schema.shifts import EmployeeState
 
 # First party imports
@@ -630,3 +630,143 @@ async def test_catch_up_mirrors_the_registration_bars(pg: Pg, rig: Callable[[], 
     s.registration_agreement_needed,
     s.registration_resemblance_bar,
   ) == (11, 99, 77, 55, 2, 33)
+
+
+async def seed_afis(pg: Pg, fid: UUID, *, active: bool = True, built_at: datetime | None = None) -> UUID:
+  vid = uuid4()
+  await admin_execute(
+    pg,
+    "INSERT INTO afis_prints (id, fingerprint_id, templates, source, active, built_at, instance_id) "
+    "VALUES (%(id)s, %(f)s, %(t)s, 'registration', %(a)s, %(b)s, '2')",
+    {"id": vid, "f": fid, "t": [bytes([1, 2]), bytes([3])], "a": active, "b": built_at or datetime.now(UTC)},
+  )
+  return vid
+
+
+def local_afis(fid: UUID, *, images: int = 2) -> tuple[AfisPrint, list[AfisPrintImage]]:
+  v = AfisPrint(
+    id=uuid4(),
+    fingerprint_id=fid,
+    templates=(SecretBytes(b"a"), SecretBytes(b"bb")),
+    source=AfisPrintSource.REGISTRATION,
+    active=True,
+    built_at=datetime.now(UTC),
+    instance_id="1",
+  )
+  return v, [
+    AfisPrintImage(afis_print_id=v.id, position=n, image=SecretBytes(b"img%d" % n), width=3, height=2, scan_id=None)
+    for n in range(images)
+  ]
+
+
+async def test_catch_up_copies_only_active_afis_versions(pg: Pg, rig: Callable[[], Awaitable[Rig]]) -> None:
+  ann = await seed_employee(pg)
+  fid = await seed_print(pg, ann)
+  await seed_afis(pg, fid, active=False, built_at=datetime.now(UTC) - timedelta(days=1))
+  active = await seed_afis(pg, fid)
+  r = await rig()
+  assert [v.id for v in r.store.afis_prints()] == [active]
+  assert [bytes(t.get_secret_value()) for t in r.store.afis_prints()[0].templates] == [b"\x01\x02", b"\x03"]
+  with contextlib.closing(sqlite3.connect(r.path)) as conn:
+    assert conn.execute("SELECT count(*) FROM afis_prints").fetchone() == (1,)
+
+
+async def test_a_new_version_is_mirrored_and_announced_as_a_print_change(pg: Pg, rig: Callable[[], Awaitable[Rig]]) -> None:
+  ann = await seed_employee(pg)
+  fid = await seed_print(pg, ann)
+  r = await rig()
+  changed: list[frozenset[str]] = []
+  r.clock.add_change_listener(changed.append)
+  vid = await seed_afis(pg, fid)
+  await eventually(lambda: [v.id for v in r.store.afis_prints()] == [vid], "the version to be mirrored")
+  assert frozenset({"fingerprints"}) in changed
+
+
+async def test_an_undone_version_leaves_the_store(pg: Pg, rig: Callable[[], Awaitable[Rig]]) -> None:
+  ann = await seed_employee(pg)
+  fid = await seed_print(pg, ann)
+  await seed_afis(pg, fid)
+  r = await rig()
+  assert len(r.store.afis_prints()) == 1
+  await admin_execute(pg, "SELECT backend.afis_undo(%(f)s)", {"f": fid})  # the only version: deactivated
+  await eventually(lambda: r.store.afis_prints() == [], "the inactive version to be dropped")
+
+
+async def test_a_local_version_and_its_images_are_pushed(pg: Pg, rig: Callable[[], Awaitable[Rig]]) -> None:
+  ann = await seed_employee(pg)
+  r = await rig()
+  f = Fingerprint(
+    id=uuid4(), employee_id=ann, finger=Finger.LEFT_INDEX, template=SecretBytes(b"t"), registered_at=datetime.now(UTC), instance_id="1"
+  )
+  v, images = local_afis(f.id)
+  # No await between the inserts, so one push carries both: the version goes up after its print.
+  r.store.insert_fingerprint(f, origin="local")
+  r.store.insert_afis_print(v, images)
+  r.sync.wake()
+
+  async def landed() -> bool:
+    return await admin_execute(pg, "SELECT 1 FROM afis_prints WHERE id = %(id)s", {"id": v.id}) != []
+
+  await eventually(landed, "the version to reach PostgreSQL")
+  rows = await admin_execute(pg, "SELECT templates, source::text, active FROM afis_prints WHERE id = %(id)s", {"id": v.id})
+  assert [[bytes(t) for t in rows[0][0]], rows[0][1], rows[0][2]] == [[b"a", b"bb"], "registration", True]
+  stored = await admin_execute(
+    pg, "SELECT position, image, width, height FROM afis_print_images WHERE afis_print_id = %(id)s ORDER BY position", {"id": v.id}
+  )
+  assert [(p, bytes(i), w, h) for p, i, w, h in stored] == [(0, b"img0", 3, 2), (1, b"img1", 3, 2)]
+  await eventually(
+    lambda: r.store.unsynced_afis_prints() == [] and r.store.afis_print_images(v.id) == [], "the version to be marked synced"
+  )
+  assert r.alerts == []
+
+
+async def test_a_version_whose_fingerprint_was_deleted_is_dropped_after_one_alert(pg: Pg, rig: Callable[[], Awaitable[Rig]]) -> None:
+  ann = await seed_employee(pg)
+  r = await rig()
+  # Synced here, but the database never had it (or deleted it).
+  f = Fingerprint(
+    id=uuid4(), employee_id=ann, finger=Finger.LEFT_INDEX, template=SecretBytes(b"t"), registered_at=datetime.now(UTC), instance_id="1"
+  )
+  r.store.insert_fingerprint(f, origin="db")
+  v, images = local_afis(f.id)
+  r.store.insert_afis_print(v, images)
+  r.sync.wake()
+  await eventually(lambda: r.store.unsynced_afis_prints() == [], "the version to be dropped")
+  assert r.store.afis_prints() == []
+  assert len(r.alerts) == 1
+  r.sync.wake()
+  await asyncio.sleep(0.3)
+  assert len(r.alerts) == 1
+
+
+async def test_a_version_whose_fingerprint_isnt_pushed_yet_is_kept(pg: Pg, rig: Callable[[], Awaitable[Rig]]) -> None:
+  ann = await seed_employee(pg)
+  r = await rig()
+  f = Fingerprint(
+    id=uuid4(), employee_id=ann, finger=Finger.LEFT_INDEX, template=SecretBytes(b"t"), registered_at=datetime.now(UTC), instance_id="1"
+  )
+  v, images = local_afis(f.id)
+  r.store.insert_afis_print(v, images)  # its fingerprint isn't stored, so nothing is pushed
+  r.sync.wake()
+  await asyncio.sleep(0.3)
+  assert [x.id for x in r.store.afis_prints()] == [v.id]
+  assert r.alerts == []
+
+
+async def test_catch_up_mirrors_the_afis_settings(pg: Pg, rig: Callable[[], Awaitable[Rig]]) -> None:
+  await admin_execute(
+    pg,
+    "UPDATE config.settings SET fingerprint_matcher = 'sourceafis_any', afis_match_min_score = 33.5, afis_match_margin = 2.5,"
+    " afis_refine_wait_days = 3, afis_refine_scans = 4, afis_refine_screen_bar = 21.5, afis_refine_weekly = true",
+  )
+  r = await rig()
+  s = r.clock.settings()
+  assert (
+    s.fingerprint_matcher.value,
+    s.afis_match_min_score,
+    s.afis_match_margin,
+    s.afis_refine_wait_days,
+    s.afis_refine_scans,
+    s.afis_refine_screen_bar,
+    s.afis_refine_weekly,
+  ) == ("sourceafis_any", 33.5, 2.5, 3, 4, 21.5, True)

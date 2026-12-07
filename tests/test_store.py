@@ -11,6 +11,7 @@ import pytest
 from pydantic import SecretBytes
 from timeclock_schema.base import REVEAL
 from timeclock_schema.enums import (
+  AfisPrintSource,
   BypassReason,
   CorrectionAction,
   Finger,
@@ -20,6 +21,8 @@ from timeclock_schema.enums import (
   ScanResult,
 )
 from timeclock_schema.models import (
+  AfisPrint,
+  AfisPrintImage,
   Employee,
   Fingerprint,
   FingerprintBypass,
@@ -531,6 +534,7 @@ def test_a_bad_settings_row_reads_as_defaults(db_path: Path) -> None:
     ("punches", "id, employee_id, at, origin, synced", "?, 1, 'x', 'local', 0"),
     ("fingerprint_bypasses", "id, punch_id, at, synced", "?, NULL, 'x', 0"),
     ("fingerprints", "id, employee_id, origin, synced", "?, 1, 'local', 0"),
+    ("afis_prints", "id, fingerprint_id, origin, synced", "?, 'f', 'local', 0"),
     ("fingerprint_changes", "id, employee_id", "?, 1"),
     ("fingerprint_scans", "id, at, settled", "?, 'x', 1"),
   ],
@@ -626,3 +630,82 @@ def test_the_scan_push_query_uses_the_settled_index(store: LocalStore, db_path: 
   detail = " ".join(row[3] for row in plan)
   assert "fingerprint_scans_settled_at" in detail
   assert "TEMP B-TREE" not in detail
+
+
+def afis(fid: UUID, *, active: bool = True, built_at: datetime = T, vid: UUID | None = None) -> AfisPrint:
+  return AfisPrint(
+    id=vid or uuid4(),
+    fingerprint_id=fid,
+    templates=(SecretBytes(b"t0"), SecretBytes(b"t1")),
+    source=AfisPrintSource.REGISTRATION,
+    active=active,
+    built_at=built_at,
+    instance_id="clock-a",
+  )
+
+
+def afis_image(vid: UUID, position: int) -> AfisPrintImage:
+  return AfisPrintImage(afis_print_id=vid, position=position, image=SecretBytes(b"img%d" % position), width=3, height=2, scan_id=None)
+
+
+def test_a_local_afis_print_round_trips_until_synced(store: LocalStore, db_path: Path) -> None:
+  f = fp()
+  store.insert_fingerprint(f, origin="db")
+  v = afis(f.id)
+  store.insert_afis_print(v, [afis_image(v.id, 0), afis_image(v.id, 1)])
+  assert store.unsynced_afis_prints() == [v]
+  assert [i.image.get_secret_value() for i in store.afis_print_images(v.id)] == [b"img0", b"img1"]
+  assert store.afis_print_images(v.id)[0].width == THREE
+  store.mark_afis_print_synced(v.id)
+  assert store.unsynced_afis_prints() == []
+  assert store.afis_print_images(v.id) == []
+  assert store.afis_prints() == [v]
+  assert query(db_path, "SELECT count(*) FROM afis_print_images") == [(0,)]
+
+
+def test_a_version_waits_for_its_fingerprint_to_be_pushed(store: LocalStore) -> None:
+  f = fp()
+  store.insert_fingerprint(f, origin="local")
+  v = afis(f.id)
+  store.insert_afis_print(v, [])
+  assert store.unsynced_afis_prints() == []
+  store.mark_fingerprint_synced(f.id)
+  assert store.unsynced_afis_prints() == [v]
+
+
+def test_replace_db_afis_prints_keeps_unsynced_local_versions(store: LocalStore) -> None:
+  f = fp()
+  mine, kept, gone, fetched = afis(f.id), afis(uuid4()), afis(uuid4()), afis(uuid4())
+  store.insert_afis_print(mine, [afis_image(mine.id, 0)])
+  store.upsert_db_afis_print(gone)
+  store.upsert_db_afis_print(kept)
+  store.replace_db_afis_prints([kept, fetched])
+  assert {v.id for v in store.afis_prints()} == {mine.id, kept.id, fetched.id}
+  assert len(store.afis_print_images(mine.id)) == 1
+  store.mark_afis_print_synced(mine.id)
+  store.replace_db_afis_prints([])  # a synced local version the database no longer holds goes too
+  assert store.afis_prints() == []
+
+
+def test_afis_prints_offers_one_active_version_per_fingerprint(store: LocalStore) -> None:
+  fid = uuid4()
+  old, new, inactive = afis(fid, built_at=T), afis(fid, built_at=T + timedelta(days=1)), afis(uuid4(), active=False)
+  for v in (old, new, inactive):
+    store.upsert_db_afis_print(v)
+  assert store.afis_prints() == [new]
+  store.delete_afis_print(new.id)
+  assert store.afis_prints() == [old]
+
+
+def test_deleting_a_fingerprint_takes_its_versions_with_it(store: LocalStore, db_path: Path) -> None:
+  f, other = fp(), fp()
+  for g in (f, other):
+    store.insert_fingerprint(g, origin="db")
+  v, w = afis(f.id), afis(other.id)
+  store.insert_afis_print(v, [afis_image(v.id, 0)])
+  store.upsert_db_afis_print(w)
+  store.delete_fingerprint(f.id)
+  assert [x.id for x in store.afis_prints()] == [w.id]
+  assert query(db_path, "SELECT count(*) FROM afis_print_images") == [(0,)]
+  store.remove_fingerprint(other.id)
+  assert store.afis_prints() == []

@@ -19,6 +19,8 @@ from uuid import UUID
 from pydantic import SecretBytes, ValidationError
 from timeclock_schema.base import REVEAL, TimeclockModel
 from timeclock_schema.models import (
+  AfisPrint,
+  AfisPrintImage,
   BusinessHours,
   Employee,
   Fingerprint,
@@ -65,12 +67,14 @@ _COPIED: tuple[tuple[str, type[TimeclockModel], str], ...] = (
   ("punches", Punch, "synced = 1"),
   ("fingerprints", Fingerprint, "synced = 1"),
   ("fingerprint_bypasses", FingerprintBypass, "synced = 1"),
+  ("afis_prints", AfisPrint, "synced = 1"),
 )
 _UNSENT: tuple[tuple[str, type[TimeclockModel], str], ...] = (
   ("pending_employees", Employee, "1"),
   ("punches", Punch, "synced = 0"),
   ("fingerprint_bypasses", FingerprintBypass, "synced = 0"),
   ("fingerprints", Fingerprint, "synced = 0"),
+  ("afis_prints", AfisPrint, "synced = 0"),  # its images are plain columns; this row is what's checked
   ("fingerprint_changes", FingerprintChange, "1"),
   ("fingerprint_scans", FingerprintScan, "1"),  # bytes live in other columns, never read here
 )
@@ -96,6 +100,20 @@ CREATE TABLE IF NOT EXISTS punch_corrections (id TEXT PRIMARY KEY, punch_id TEXT
 CREATE TABLE IF NOT EXISTS fingerprints (
   id TEXT PRIMARY KEY, employee_id INTEGER NOT NULL, origin TEXT NOT NULL, synced INTEGER NOT NULL, json TEXT NOT NULL
 );
+-- SourceAFIS versions: the database's active ones, and those built here until pushed (then their images are deleted).
+-- Nothing links to `fingerprints` here (a version can arrive first), so the trigger below does the cascade.
+CREATE TABLE IF NOT EXISTS afis_prints (
+  id TEXT PRIMARY KEY, fingerprint_id TEXT NOT NULL, origin TEXT NOT NULL, synced INTEGER NOT NULL, json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS afis_prints_fingerprint ON afis_prints (fingerprint_id);
+CREATE TABLE IF NOT EXISTS afis_print_images (
+  afis_print_id TEXT NOT NULL, position INTEGER NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, scan_id TEXT,
+  image BLOB NOT NULL, PRIMARY KEY (afis_print_id, position)
+);
+CREATE TRIGGER IF NOT EXISTS fingerprints_afis_cascade AFTER DELETE ON fingerprints BEGIN
+  DELETE FROM afis_print_images WHERE afis_print_id IN (SELECT id FROM afis_prints WHERE fingerprint_id = old.id);
+  DELETE FROM afis_prints WHERE fingerprint_id = old.id;
+END;
 -- Prints removed here that the database may still hold. `replaced_by` null: a removal pushed on its own; else the new
 -- print of a re-register, pushed in that print's transaction. Catch-up and notifications never bring one back.
 CREATE TABLE IF NOT EXISTS fingerprint_removals (id TEXT PRIMARY KEY, replaced_by TEXT);
@@ -459,6 +477,98 @@ class LocalStore:
     with self._lock:
       rows = self._conn.execute(f"SELECT json FROM fingerprints WHERE {_VISIBLE} ORDER BY id").fetchall()
     return [Fingerprint.model_validate_json(r[0]) for r in rows]
+
+  # -- SourceAFIS versions ------------------------------------------------------------------------------------------
+
+  def insert_afis_print(self, v: AfisPrint, images: Sequence[AfisPrintImage]) -> None:
+    """Store a version built here with its source images, unsynced until pushed."""
+    with self._lock, self._conn:
+      self._conn.execute(
+        "INSERT OR IGNORE INTO afis_prints (id, fingerprint_id, origin, synced, json) VALUES (?, ?, 'local', 0, ?)",
+        (str(v.id), str(v.fingerprint_id), _dump(v)),
+      )
+      self._conn.executemany(
+        "INSERT OR IGNORE INTO afis_print_images (afis_print_id, position, width, height, scan_id, image) VALUES (?, ?, ?, ?, ?, ?)",
+        [
+          (
+            str(i.afis_print_id),
+            i.position,
+            i.width,
+            i.height,
+            None if i.scan_id is None else str(i.scan_id),
+            i.image.get_secret_value(),
+          )
+          for i in images
+        ],
+      )
+
+  def upsert_db_afis_print(self, v: AfisPrint) -> None:
+    """Apply a database copy: update an existing row's JSON (origin and synced stay), else insert it as `db`."""
+    with self._lock, self._conn:
+      self._conn.execute(
+        "INSERT INTO afis_prints (id, fingerprint_id, origin, synced, json) VALUES (?, ?, 'db', 1, ?) "
+        "ON CONFLICT (id) DO UPDATE SET fingerprint_id = excluded.fingerprint_id, json = excluded.json",
+        (str(v.id), str(v.fingerprint_id), _dump(v)),
+      )
+
+  def delete_afis_print(self, vid: UUID) -> None:
+    """Delete a version and its images."""
+    with self._lock, self._conn:
+      self._conn.execute("DELETE FROM afis_print_images WHERE afis_print_id = ?", (str(vid),))
+      self._conn.execute("DELETE FROM afis_prints WHERE id = ?", (str(vid),))
+
+  def replace_db_afis_prints(self, vs: Sequence[AfisPrint]) -> None:
+    """Replace the synced copies with the database's active versions; unsynced local ones stay."""
+    fetched = {str(v.id) for v in vs}
+    with self._lock, self._conn:
+      for v in vs:
+        self._conn.execute(
+          "INSERT INTO afis_prints (id, fingerprint_id, origin, synced, json) VALUES (?, ?, 'db', 1, ?) "
+          "ON CONFLICT (id) DO UPDATE SET fingerprint_id = excluded.fingerprint_id, json = excluded.json",
+          (str(v.id), str(v.fingerprint_id), _dump(v)),
+        )
+      stale = [(r[0],) for r in self._conn.execute("SELECT id FROM afis_prints WHERE synced = 1").fetchall() if r[0] not in fetched]
+      self._conn.executemany("DELETE FROM afis_print_images WHERE afis_print_id = ?", stale)
+      self._conn.executemany("DELETE FROM afis_prints WHERE id = ?", stale)
+
+  def afis_prints(self) -> list[AfisPrint]:
+    """Return the active versions, one per fingerprint (the latest `built_at` if a swap leaves two for a moment)."""
+    with self._lock:
+      rows = self._conn.execute("SELECT json FROM afis_prints ORDER BY id").fetchall()
+    latest: dict[UUID, AfisPrint] = {}
+    for (text,) in rows:
+      v = AfisPrint.model_validate_json(text)
+      if v.active and (v.fingerprint_id not in latest or v.built_at > latest[v.fingerprint_id].built_at):
+        latest[v.fingerprint_id] = v
+    return list(latest.values())
+
+  def unsynced_afis_prints(self) -> list[AfisPrint]:
+    """Return versions not yet pushed whose fingerprint already is: a version can't land before its fingerprint."""
+    with self._lock:
+      rows = self._conn.execute(
+        "SELECT a.json FROM afis_prints a JOIN fingerprints f ON f.id = a.fingerprint_id "
+        "WHERE a.synced = 0 AND f.synced = 1 ORDER BY a.id"
+      ).fetchall()
+    return [AfisPrint.model_validate_json(r[0]) for r in rows]
+
+  def afis_print_images(self, vid: UUID) -> list[AfisPrintImage]:
+    """Return a version's stored source images by position."""
+    with self._lock:
+      rows = self._conn.execute(
+        "SELECT position, width, height, scan_id, image FROM afis_print_images WHERE afis_print_id = ? ORDER BY position", (str(vid),)
+      ).fetchall()
+    return [
+      AfisPrintImage(
+        afis_print_id=vid, position=pos, width=w, height=h, scan_id=None if sid is None else UUID(sid), image=SecretBytes(img)
+      )
+      for pos, w, h, sid, img in rows
+    ]
+
+  def mark_afis_print_synced(self, vid: UUID) -> None:
+    """Mark a pushed version synced and drop its images, which the database now holds."""
+    with self._lock, self._conn:
+      self._conn.execute("UPDATE afis_prints SET synced = 1 WHERE id = ?", (str(vid),))
+      self._conn.execute("DELETE FROM afis_print_images WHERE afis_print_id = ?", (str(vid),))
 
   # -- unsynced queue and prune -------------------------------------------------------------------------------------
 
