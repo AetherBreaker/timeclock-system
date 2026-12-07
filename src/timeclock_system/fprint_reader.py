@@ -167,12 +167,20 @@ class FprintReader:
       self._device.disconnect(handler)
     return capture_of(match, probe)
 
-  def capture(self, cancel: Gio.Cancellable, on_status: Callable[[FingerStatus], None]) -> bytes:
-    """Capture one press: an empty-gallery identify's probe, serialized (FP3, one press). Raises like `identify`."""
+  def capture(self, cancel: Gio.Cancellable, on_status: Callable[[FingerStatus], None]) -> tuple[bytes, ScanImage | None]:
+    """Capture one press: an empty-gallery identify's probe, serialized (FP3, one press), and its raw image. Raises like `identify`."""
     handler = self._watch_finger(on_status)
     try:
       _match, probe = self._device.identify_sync([], cancel, None, None)
-      return bytes(probe.serialize())
+      data = bytes(probe.serialize())
+      # As `capture_of`: the image is best effort and must not cost the press its probe.
+      try:
+        raw = probe.get_image()
+        image = None if raw is None else ScanImage(bytes(raw.get_data()), raw.get_width(), raw.get_height())
+      except Exception as e:  # noqa: BLE001 - best effort
+        LOGGER.warning("the press's image is unavailable: %s: %s", type(e).__name__, e)
+        image = None
+      return data, image
     except GLib.Error as e:
       raise _reader_error(e) from e
     finally:
@@ -246,7 +254,7 @@ def _probe_identify(reader: FprintReader) -> None:
     captured = []
     while len(captured) < 5:  # noqa: PLR2004
       try:
-        captured.append(reader.capture(reader.new_cancel(), lambda _status: None))
+        captured.append(reader.capture(reader.new_cancel(), lambda _status: None)[0])
         print(f"press {len(captured)}/5")
       except RetryScan as e:
         print(f"press {len(captured) + 1}/5 (retry: {e})")

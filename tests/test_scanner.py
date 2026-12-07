@@ -172,12 +172,12 @@ class FakeReader:
     finally:
       self._record("identify_end")
 
-  def capture(self, cancel: CancelToken, on_status: Callable[[FingerStatus], None]) -> bytes:
+  def capture(self, cancel: CancelToken, on_status: Callable[[FingerStatus], None]) -> tuple[bytes, ScanImage | None]:
     self._record("capture")
     try:
       outcome = self._play(self.captures, cancel, on_status)
       assert isinstance(outcome, bytes)
-      return outcome
+      return outcome, ScanImage(b"image-" + outcome, 2, 3)
     finally:
       self._record("capture_end")
 
@@ -699,6 +699,12 @@ def test_set_gallery_carries_the_bar(make: Callable[..., Harness]) -> None:
   assert h.of(Pressed).press.resembled == {}
 
 
+def test_press_carries_its_image(make: Callable[..., Harness]) -> None:
+  h = make(FakeReader(captures=[b"p0"]), FAST, registrant=1)
+  gallery_of(h.event())
+  assert h.of(Pressed).press.image == ScanImage(b"image-p0", 2, 3)
+
+
 def test_register_posts_pressed_with_scores(make: Callable[..., Harness]) -> None:
   scores = {
     **B_OWN,
@@ -713,9 +719,9 @@ def test_register_posts_pressed_with_scores(make: Callable[..., Harness]) -> Non
   matching = FakeMatching(decoded={b"tb": TB, b"p0": (M0,), b"p1": (M1,), b"p2": (M2,)}, scores=scores)
   h = make(FakeReader(captures=[b"p0", b"p1", b"p2"]), FAST, registrant=1, matching=matching)
   gallery_of(h.event())
-  assert h.of(Pressed) == Pressed(Press(0, M0, b"p0", {}, {B: (12, 34)}))
-  assert h.of(Pressed) == Pressed(Press(1, M1, b"p1", {0: 45}, {B: (5, 6)}))
-  assert h.of(Pressed) == Pressed(Press(2, M2, b"p2", {0: 50, 1: 0}, {B: (41, 0)}, {B: B_OTHER}))
+  assert h.of(Pressed) == Pressed(Press(0, M0, b"p0", {}, {B: (12, 34)}, image=ScanImage(b"image-p0", 2, 3)))
+  assert h.of(Pressed) == Pressed(Press(1, M1, b"p1", {0: 45}, {B: (5, 6)}, image=ScanImage(b"image-p1", 2, 3)))
+  assert h.of(Pressed) == Pressed(Press(2, M2, b"p2", {0: 50, 1: 0}, {B: (41, 0)}, {B: B_OTHER}, ScanImage(b"image-p2", 2, 3)))
 
 
 def test_register_rearms_before_scores_return(make: Callable[..., Harness]) -> None:
@@ -890,7 +896,7 @@ def test_set_mode_ends_register(make: Callable[..., Harness]) -> None:
   h.scanner.register(1)
   gallery_of(h.event())
   assert h.event() == Captured(0)
-  assert h.of(Pressed) == Pressed(Press(0, ONE_PRESS[0], b"p1", {}, {B: (0,)}))
+  assert h.of(Pressed) == Pressed(Press(0, ONE_PRESS[0], b"p1", {}, {B: (0,)}, image=ScanImage(b"image-p1", 2, 3)))
 
 
 def test_set_mode_rejects_register(make: Callable[..., Harness]) -> None:

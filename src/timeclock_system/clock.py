@@ -21,6 +21,7 @@ import bcrypt
 from pydantic import SecretBytes, SecretStr
 from timeclock_afis import Template
 from timeclock_schema.enums import (
+  AfisPrintSource,
   BypassReason,
   EmployeeRole,
   Finger,
@@ -31,6 +32,8 @@ from timeclock_schema.enums import (
   ScanResult,
 )
 from timeclock_schema.models import (
+  AfisPrint,
+  AfisPrintImage,
   BusinessHours,
   Employee,
   Fingerprint,
@@ -46,7 +49,7 @@ from timeclock_schema.rules import RuleContext, RuleValidationError, ValidatedRu
 from timeclock_schema.shifts import EmployeeState, apply_corrections, build_timeline, total_hours, week_bounds
 
 # First party imports
-from timeclock_system.afis import AfisGalleryPrint
+from timeclock_system.afis import SCAN_DPI, AfisGalleryPrint, ScanImage
 from timeclock_system.hours import applicable_hours
 from timeclock_system.matching import GalleryPrint
 from timeclock_system.store import AFIS_GRACE
@@ -653,11 +656,20 @@ class Clock:
     return e
 
   async def register_fingerprint(
-    self, employee_id: int, template: bytes, finger: Finger, *, approval: Approval | None = None, replaces: UUID | None = None
+    self,
+    employee_id: int,
+    template: bytes,
+    finger: Finger,
+    *,
+    approval: Approval | None = None,
+    replaces: UUID | None = None,
+    press_images: Sequence[ScanImage | None] = (),
   ) -> Fingerprint:
     """Store a newly enrolled print as a local, unsynced registration, and log it.
 
-    `replaces` (a re-register) is removed with it; only a first registration goes without `approval`.
+    `replaces` (a re-register) is removed with it; only a first registration goes without `approval`. `press_images` are
+    the merged presses' raw images: those that yield a SourceAFIS template make the finger's active version, stored with
+    them. With none, the finger has no version and only the old matcher covers it.
     """
     now = self._now()
     f = Fingerprint(
@@ -670,9 +682,36 @@ class Clock:
     )
     action = FingerprintChangeAction.ADD if replaces is None else FingerprintChangeAction.REPLACE
     change = self._fingerprint_change(employee_id, finger, action, approval, now)
-    await asyncio.to_thread(
-      lambda: (self._store.insert_fingerprint(f, origin="local", replaces=replaces), self._store.insert_fingerprint_change(change))
-    )
+
+    def store() -> None:
+      # Extraction is CPU work, so it shares this thread; a ValueError drops that press (an unusable image) from the version.
+      built: list[tuple[ScanImage, Template]] = []
+      for image in press_images:
+        if image is None:
+          continue
+        try:
+          built.append((image, Template.from_image(image.data, image.width, image.height, SCAN_DPI)))
+        except ValueError:
+          logger.warning("a press image can't make a SourceAFIS template (%dx%d)", image.width, image.height)
+      self._store.insert_fingerprint(f, origin="local", replaces=replaces)
+      if built:
+        v = AfisPrint(
+          id=uuid4(),
+          fingerprint_id=f.id,
+          templates=tuple(SecretBytes(t.to_bytes()) for _image, t in built),
+          source=AfisPrintSource.REGISTRATION,
+          active=True,
+          built_at=now,
+          instance_id=self.instance_id,
+        )
+        images = [
+          AfisPrintImage(afis_print_id=v.id, position=i, image=SecretBytes(img.data), width=img.width, height=img.height)
+          for i, (img, _t) in enumerate(built)
+        ]
+        self._store.insert_afis_print(v, images)
+      self._store.insert_fingerprint_change(change)
+
+    await asyncio.to_thread(store)
     for cb in self._record_listeners:
       cb(f)
     self.notify_changed({"fingerprints"})

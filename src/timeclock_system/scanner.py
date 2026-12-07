@@ -248,8 +248,8 @@ class Reader(Protocol):
     """
     ...
 
-  def capture(self, cancel: CancelToken, on_status: Callable[[FingerStatus], None]) -> bytes:
-    """Capture one press and return it as a serialized one-press template. Raises like `identify`."""
+  def capture(self, cancel: CancelToken, on_status: Callable[[FingerStatus], None]) -> tuple[bytes, ScanImage | None]:
+    """Capture one press: a serialized one-press template and its raw image (None if the best-effort read failed). Raises like `identify`."""
     ...
 
   def merge(self, presses: Sequence[bytes]) -> bytes:
@@ -690,7 +690,7 @@ class Scanner:
         return  # a queued merge runs first
       self._token = token
       self._arm_idle()
-    probe, outcome = self._capture(token)
+    captured, outcome = self._capture(token)
     with self._lock:
       self._token, self._timed_out = None, None
       if self._idle is not None:
@@ -702,9 +702,9 @@ class Scanner:
       if isinstance(outcome, EnrollFailed):
         self._mode, self._registrant = ReaderMode.READY, None
         ended = self._end_scoring()
-      elif probe is not None and (scoring := self._scoring) is not None:  # none once a merge ended it
+      elif captured is not None and (scoring := self._scoring) is not None:  # none once a merge ended it
         outcome = Captured(self._next_press)
-        add = scoring, self._next_press, probe
+        add = scoring, self._next_press, *captured
         self._next_press += 1
         self._outstanding += 1
       if outcome is not None:
@@ -712,8 +712,8 @@ class Scanner:
     if ended is not None:
       ended.close()
     if add is not None:
-      scoring, press_id, probe = add
-      scoring.add(press_id, probe)  # outside _lock (module docstring); a no-op if the session ended meanwhile
+      scoring, press_id, probe, image = add
+      scoring.add(press_id, probe, image)  # outside _lock (module docstring); a no-op if the session ended meanwhile
     # As _ready_once: no pause unless the call was cut short with the finger down, so READY's next match (after a failed
     # or cancelled press) doesn't read it. A retry keeps §6.2's never-spin pause.
     if isinstance(outcome, PressRetry):
@@ -721,8 +721,8 @@ class Scanner:
     elif self._held:
       self._wake.wait(self._timings.finger_off_pause)
 
-  def _capture(self, token: CancelToken) -> tuple[bytes | None, PressRetry | EnrollFailed | None]:
-    # Split out of _register_once for C901: one capture, as its probe or what to post instead. None for both: a merge,
+  def _capture(self, token: CancelToken) -> tuple[tuple[bytes, ScanImage | None] | None, PressRetry | EnrollFailed | None]:
+    # Split out of _register_once for C901: one capture, as its probe and image or what to post instead. None for both: a merge,
     # set_mode or stop cancelled it.
     try:
       return self._blocking(self._reader.capture, token, self._on_status), None

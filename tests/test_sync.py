@@ -11,11 +11,13 @@ Without the variable every test here skips. Each test gets its own freshly migra
 # Standard library imports
 import asyncio
 import contextlib
+import gzip
 import os
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, LiteralString, cast
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
@@ -42,6 +44,7 @@ from timeclock_schema.models import AfisPrint, AfisPrintImage, Employee, Fingerp
 from timeclock_schema.shifts import EmployeeState
 
 # First party imports
+from timeclock_system.afis import ScanImage
 from timeclock_system.clock import Approval, Clock, NewEmployee
 from timeclock_system.scanner import ScanReport
 from timeclock_system.store import LocalStore
@@ -50,7 +53,6 @@ from timeclock_system.sync import DatabaseSync, DbStatus
 if TYPE_CHECKING:
   # Standard library imports
   from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-  from pathlib import Path
 
 pytestmark = pytest.mark.skipif(
   not os.environ.get("TIMECLOCK_TEST_PG_DSN"), reason="needs TIMECLOCK_TEST_PG_DSN (see module docstring)"
@@ -784,6 +786,26 @@ async def test_a_local_version_and_its_images_are_pushed(pg: Pg, rig: Callable[[
     lambda: r.store.unsynced_afis_prints() == [] and r.store.afis_print_images(v.id) == [], "the version to be marked synced"
   )
   assert r.alerts == []
+
+
+async def test_a_registered_print_pushes_the_fingerprint_then_the_version_then_the_images(
+  pg: Pg, rig: Callable[[], Awaitable[Rig]]
+) -> None:
+  ann = await seed_employee(pg)
+  r = await rig()
+  pixels = gzip.decompress((Path(__file__).parent / "fixtures" / "afis" / "ridges-0a.raw.gz").read_bytes())
+  f = await r.clock.register_fingerprint(ann, b"tmpl", Finger.LEFT_INDEX, press_images=[ScanImage(pixels, 384, 290)] * 2)
+  r.sync.wake()
+
+  async def landed() -> bool:
+    return await admin_execute(pg, "SELECT 1 FROM afis_print_images") != []
+
+  await eventually(landed, "the registered version's images to reach PostgreSQL")
+  [(fid, templates)] = await admin_execute(pg, "SELECT fingerprint_id, templates FROM afis_prints")
+  assert (fid, len(templates)) == (f.id, 2)
+  rows = await admin_execute(pg, "SELECT position, width, height, scan_id FROM afis_print_images ORDER BY position")
+  assert rows == [(0, 384, 290, None), (1, 384, 290, None)]
+  await eventually(lambda: r.store.unsynced_afis_prints() == [], "the version to be marked synced")
 
 
 async def test_a_version_whose_fingerprint_was_deleted_is_dropped_after_one_alert(pg: Pg, rig: Callable[[], Awaitable[Rig]]) -> None:
