@@ -52,6 +52,18 @@ first, then Claude's own calls, which the owner can overturn while reading the d
   press images.
 - Registration keeps today's press checks. Proposed alongside the point above.
 - The old matcher keeps today's 45 and margin 20 when it covers a print.
+- After the builder check:
+  - **Refinement is keyed by the `fingerprints` row.** A re-registration starts fresh, and the old print's scans never
+    rebuild the new one.
+  - **The selection rule is copied exactly from the replay's analysis code**, including its pool of at most 6 scans
+    per 7-day period.
+  - **Undo swaps versions, so it can be reversed.** On a switch-day build, which has no previous version, it makes the
+    finger uncovered. Either way it puts the finger on hold until a line clears the hold, so refinement can't silently
+    redo it.
+  - **Under `old`, the punch doesn't wait for SourceAFIS.** Every scan records SourceAFIS's time. The production clocks'
+    times are reported before the flip. There is no timeout.
+  - **The owner's `scan_log` view follows the decision.** Its name and score are the deciding matcher's pick, and it
+    gains each matcher's own columns.
 
 ## Open
 
