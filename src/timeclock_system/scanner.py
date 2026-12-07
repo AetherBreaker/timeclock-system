@@ -648,19 +648,28 @@ class Scanner:
       decided = replace(old, scan=replace(scan, decided_by=MatcherName.OLD if isinstance(old, Matched) else None))
       self._post(decided)
       if capture.image is not None:
-        self._post(AfisAnswered(scan.scan_id, self._afis_answer(capture.image, afis, rules)))
+        self._post(AfisAnswered(scan.scan_id, self._afis_answer(scan.scan_id, capture.image, afis, rules)))
       return decided
-    answer = AfisAnswer(None, None, None, (), None) if capture.image is None else self._afis_answer(capture.image, afis, rules)
+    answer = (
+      AfisAnswer(None, None, None, (), None) if capture.image is None else self._afis_answer(scan.scan_id, capture.image, afis, rules)
+    )
     result, decided_by, print_id, employee_id = choose(scan, answer, rules.matcher, {a.print_id for a in afis})
     scan = replace(scan, result=result, afis=answer, decided_by=decided_by)
     event = NoMatch(scan) if print_id is None or employee_id is None else Matched(print_id, employee_id, scan)
     self._post(event)
     return event
 
-  def _afis_answer(self, image: ScanImage, afis: Sequence[AfisGalleryPrint], rules: MatchRules) -> AfisAnswer:
-    # Timed from extraction through scoring, in whole milliseconds.
+  def _afis_answer(self, scan_id: UUID, image: ScanImage, afis: Sequence[AfisGalleryPrint], rules: MatchRules) -> AfisAnswer:
+    # Timed from extraction through scoring, in whole milliseconds. A SourceAFIS failure is an answer with no result, as an
+    # unreadable image is: it must never end the scanner thread. BaseException, since pyo3's PanicException derives from it.
     start = self._monotonic()
-    scores = self._afis.score(image, afis)
+    try:
+      scores = self._afis.score(image, afis)
+    except KeyboardInterrupt, SystemExit:
+      raise
+    except BaseException:
+      LOGGER.exception("SourceAFIS failed on fingerprint scan %s; it has no answer", scan_id)
+      scores = None
     return decide_afis(scores, afis, rules.afis_min_score, rules.afis_margin, round((self._monotonic() - start) * 1000))
 
   def _register_once(self, mode_changes: int) -> None:  # noqa: C901  # one press, read top to bottom

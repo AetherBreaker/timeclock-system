@@ -260,10 +260,13 @@ class FakeAfisScorer:
   def __init__(self, scores: Mapping[UUID, float] | None = None) -> None:
     self.scores = scores if scores is not None else {}
     self.fail = False
+    self.error: BaseException | None = None  # raised by every call
     self.images: list[ScanImage] = []
 
   def score(self, image: ScanImage, gallery: Sequence[AfisGalleryPrint]) -> dict[UUID, float] | None:
     self.images.append(image)
+    if self.error is not None:
+      raise self.error
     return None if self.fail else {p.print_id: self.scores.get(p.print_id, 0.0) for p in gallery}
 
 
@@ -1191,3 +1194,46 @@ def test_same_afis_gallery_does_not(make: Callable[..., Harness]) -> None:
   h.scanner.set_gallery(GALLERY, same, rules(MARGIN, MIN_SCORE), BAR)
   with pytest.raises(queue.Empty):
     h.reader.next_call("identify_end", timeout=0.3)
+
+
+class FakePanic(BaseException):
+  """Stands in for pyo3's PanicException, which derives from BaseException, not Exception."""
+
+
+def test_afis_failure_under_old_still_records_and_keeps_scanning(
+  make: Callable[..., Harness], caplog: pytest.LogCaptureFixture
+) -> None:
+  scorer = FakeAfisScorer()
+  scorer.error = FakePanic("rust panicked")
+  h = make(FakeReader([HIT_A, HIT_B]), ScannerTimings(finger_off_pause=0.01), afis=scorer)
+  first = scan_of(matched(h.event(), A))
+  answered = h.answer()
+  assert answered.scan_id == first.scan_id  # still posted, so the row isn't left pending until the grace
+  assert answered.afis.result is None
+  assert isinstance(answered.afis.ms, int)
+  matched(h.event(), B)  # the scanner thread lives on
+  assert h.answer().afis.result is None
+  assert h.hooked.empty()
+  assert any(str(first.scan_id) in r.getMessage() for r in caplog.records if r.name == "timeclock_system.scanner")
+
+
+@pytest.mark.parametrize(
+  ("capture", "print_id"),
+  [(cap(A2, (A2, 80), (B, 20)), A2), (HIT_A, None)],
+  ids=["uncovered rescued", "covered refused"],
+)
+def test_afis_failure_under_sourceafis_counts_as_not_accepting(
+  make: Callable[..., Harness], capture: Capture, print_id: UUID | None
+) -> None:
+  scorer = FakeAfisScorer()
+  scorer.error = RuntimeError("extraction failed")
+  h = make(FakeReader([capture]), matcher=FingerprintMatcher.SOURCEAFIS, afis=scorer)
+  event = h.event()
+  scan = scan_of(event)
+  assert scan.afis is not None
+  assert scan.afis.result is None
+  if print_id is None:
+    assert (no_match(event).scan, scan.result, scan.decided_by) == (scan, ScanResult.NO_MATCH, None)
+  else:
+    assert (matched(event, print_id).scan, scan.decided_by) == (scan, MatcherName.OLD)
+  assert h.hooked.empty()
