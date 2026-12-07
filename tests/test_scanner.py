@@ -254,7 +254,7 @@ class FakeMatching:
 class FakeAfisScorer:
   """SourceAFIS's scoring, scripted: every gallery print gets its score in `scores` (else 0.0); None scores nothing.
 
-  Each call's image is recorded in `images`.
+  Each call's image is recorded in `images`. While `gate` is clear a call blocks on it (the fixture sets it at teardown).
   """
 
   def __init__(self, scores: Mapping[UUID, float] | None = None) -> None:
@@ -262,9 +262,12 @@ class FakeAfisScorer:
     self.fail = False
     self.error: BaseException | None = None  # raised by every call
     self.images: list[ScanImage] = []
+    self.gate = threading.Event()
+    self.gate.set()
 
   def score(self, image: ScanImage, gallery: Sequence[AfisGalleryPrint]) -> dict[UUID, float] | None:
     self.images.append(image)
+    self.gate.wait()
     if self.error is not None:
       raise self.error
     return None if self.fail else {p.print_id: self.scores.get(p.print_id, 0.0) for p in gallery}
@@ -397,9 +400,10 @@ def make(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..., Harness]]:
 
   yield build
   for harness in harnesses:
+    harness.afis.gate.set()
     harness.scanner.stop()
   for thread in threading.enumerate():
-    if thread.name == "scanner" or thread.name.startswith("matcher") or isinstance(thread, threading.Timer):
+    if thread.name in {"scanner", "afis"} or thread.name.startswith("matcher") or isinstance(thread, threading.Timer):
       thread.join(WAIT)
       assert not thread.is_alive(), thread
 
@@ -1226,12 +1230,11 @@ def test_afis_failure_under_old_still_records_and_keeps_scanning(
   scorer.error = FakePanic("rust panicked")
   h = make(FakeReader([HIT_A, HIT_B]), ScannerTimings(finger_off_pause=0.01), afis=scorer)
   first = scan_of(matched(h.event(), A))
-  answered = h.answer()
-  assert answered.scan_id == first.scan_id  # still posted, so the row isn't left pending until the grace
-  assert answered.afis.result is None
-  assert isinstance(answered.afis.ms, int)
-  matched(h.event(), B)  # the scanner thread lives on
-  assert h.answer().afis.result is None
+  second = scan_of(matched(h.event(), B))  # the scanner thread lives on
+  answers = {a.scan_id: a.afis for a in (h.answer(), h.answer())}  # the second may be skipped, so first in either order
+  assert answers[first.scan_id].result is None  # still posted, so the row isn't left pending until the grace
+  assert isinstance(answers[first.scan_id].ms, int)
+  assert answers[second.scan_id].result is None
   assert h.hooked.empty()
   assert any(str(first.scan_id) in r.getMessage() for r in caplog.records if r.name == "timeclock_system.scanner")
 
@@ -1269,3 +1272,51 @@ def test_matcher_flip_applies_to_the_next_scan(make: Callable[..., Harness]) -> 
   assert (scan.result, scan.setting, scan.decided_by, scan.afis) == (ScanResult.MATCHED, FingerprintMatcher.OLD, MatcherName.OLD, None)
   assert h.answer().scan_id == scan.scan_id
   not_restarted(h)
+
+
+NO_AFIS_ANSWER = AfisAnswer(None, None, None, (), None)
+
+
+@pytest.mark.parametrize("script", [[HIT_A], [Early(HIT_A), "returned", HIT_A]], ids=["after the lift", "early"])
+def test_old_rearms_before_the_afis_answer(make: Callable[..., Harness], script: list[Outcome]) -> None:
+  # Under `old` SourceAFIS only records: its time must never hold the reader, so it runs on the afis worker.
+  scorer, returned = FakeAfisScorer({A: 55.0}), threading.Event()
+  scorer.gate.clear()
+  h = make(FakeReader([Do(returned.set) if entry == "returned" else entry for entry in script]), afis=scorer)
+  scan = scan_of(matched(h.event(), A))
+  h.reader.next_call("identify")
+  h.reader.next_call("identify")  # the next scan is armed while SourceAFIS is still scoring this one
+  assert h.answers.empty()
+  if len(script) > 1:
+    assert returned.is_set()  # libfprint's callback came back before SourceAFIS finished
+  scorer.gate.set()
+  answered = h.answer()
+  assert answered.scan_id == scan.scan_id
+  assert answered.afis.result is ScanResult.MATCHED
+
+
+def test_old_skips_afis_while_the_worker_is_busy(make: Callable[..., Harness]) -> None:
+  scorer = FakeAfisScorer({A: 55.0})
+  scorer.gate.clear()
+  h = make(FakeReader([HIT_A, HIT_B]), afis=scorer)
+  first = scan_of(matched(h.event(), A))
+  second = scan_of(matched(h.event(), B))
+  skipped = h.answer()  # at once: the row isn't held for the grace
+  assert (skipped.scan_id, skipped.afis) == (second.scan_id, NO_AFIS_ANSWER)
+  scorer.gate.set()
+  answered = h.answer()
+  assert answered.scan_id == first.scan_id
+  assert answered.afis.result is ScanResult.MATCHED
+  assert h.afis.images == [IMAGE]  # the skipped scan was never scored
+
+
+def test_flip_to_old_escapes_a_hung_afis(make: Callable[..., Harness]) -> None:
+  holder: list[Harness] = []
+  flip = Do(lambda: holder[0].scanner.set_gallery(GALLERY, AFIS_GALLERY, rules(MARGIN, MIN_SCORE, FingerprintMatcher.OLD), BAR))
+  scorer = FakeAfisScorer()
+  scorer.gate.clear()  # never returns while the test runs
+  h = make(FakeReader([flip, HIT_A, HIT_B, HIT_A]), matcher=FingerprintMatcher.SOURCEAFIS, afis=scorer)
+  holder.append(h)
+  scans = [scan_of(matched(h.event(), A)), scan_of(matched(h.event(), B)), scan_of(matched(h.event(), A))]
+  assert all(s.decided_by is MatcherName.OLD for s in scans)
+  assert [(a.scan_id, a.afis) for a in (h.answer(), h.answer())] == [(s.scan_id, NO_AFIS_ANSWER) for s in scans[1:]]
