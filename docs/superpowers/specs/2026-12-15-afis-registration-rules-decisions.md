@@ -33,15 +33,19 @@ decisions come first, then Claude's own calls, which the owner can overturn whil
 10. **One copy of the rules and one set of settings** serve both the clock and the backend (2026-12-15).
 11. **Every number is tuned for SourceAFIS** (2026-12-15). Only the spirit of each bozorth3 rule carries over, never
     its numbers.
+12. **With the switch on SourceAFIS, registration runs the SourceAFIS rules only** (2026-12-15): no bozorth3 scoring
+    of presses. The bozorth3 print is still saved from the same presses.
 
 ## Claude's calls (proposed, not yet approved)
 
-None yet.
+1. With the switch on the old matcher, registration runs today's bozorth3 rules and settings unchanged, as part of
+   keeping the old system whole (7).
 
 ## Open
 
 - What happens to a finger whose current SourceAFIS print fails the new rules when refinement can't build one that
   passes. The owner decides after seeing how many of today's prints fail the rules.
-- Which rules registration runs under each position of the matcher switch.
+- How resemblance is judged: against other people's prints only, or also against their confirmed scans, which show
+  each finger's day-to-day spread (the owner's idea, 2026-12-15).
 - Where the shared rules live, so the clock and the backend apply one copy.
 - The SourceAFIS values of the bars, from a replay of production scans and prints.
