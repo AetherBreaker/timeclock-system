@@ -17,6 +17,22 @@ decisions come first, then Claude's own calls, which the owner can overturn whil
 4. **Order** (2026-12-15): this port comes first. Next, the old matcher is turned off on punches so that scans are
    faster. Its code stays; the clocks just stop doing the extra work on every punch. That second part is settled
    separately, after this one.
+5. **Registration keeps every rule, scored by SourceAFIS** (2026-12-15): centring, the detail-point range, agreement
+   (each kept press agrees with enough others), resemblance with cases A (replace the press), B (flag the other print
+   for re-registration) and C (an admin decides). The screens stay as they are.
+6. **Resemblance is judged only against other people's SourceAFIS prints** (2026-12-15). A finger without one can't
+   be checked, and SourceAFIS can't match it either.
+7. **The old scoring system stays whole** (2026-12-15), so one switch brings it back in an emergency. Removing its code
+   is a later discussion, and only once the system is wholly independent of it.
+8. **Refinement selects by the rules** (2026-12-15). Each candidate scan must pass the press checks and must not
+   resemble another person's print. The chosen scans must each agree with enough of the others, at registration's
+   bar. A failing scan is skipped and the next best taken; with too few passing scans, the finger gets no new print
+   that run.
+9. **Refinement's screen stays on top** (2026-12-15): a new print is still refused when another person's saved scan
+   scores the screen bar against it.
+10. **One copy of the rules and one set of settings** serve both the clock and the backend (2026-12-15).
+11. **Every number is tuned for SourceAFIS** (2026-12-15). Only the spirit of each bozorth3 rule carries over, never
+    its numbers.
 
 ## Claude's calls (proposed, not yet approved)
 
@@ -25,6 +41,7 @@ None yet.
 ## Open
 
 - What happens to a finger whose current SourceAFIS print fails the new rules when refinement can't build one that
-  passes.
+  passes. The owner decides after seeing how many of today's prints fail the rules.
+- Which rules registration runs under each position of the matcher switch.
 - Where the shared rules live, so the clock and the backend apply one copy.
-- The SourceAFIS values of the bars, from a replay of production scans and registrations.
+- The SourceAFIS values of the bars, from a replay of production scans and prints.
