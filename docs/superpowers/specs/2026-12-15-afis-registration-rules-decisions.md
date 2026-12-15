@@ -42,6 +42,9 @@ decisions come first, then Claude's own calls, which the owner can overturn whil
     while scoring well under it against either print, so a check against prints alone misses them. Confirmed scans are
     those refinement trusts: matched, punched by the picked employee, uncorrected. Applies to registration presses and
     to refinement's candidates alike (2, 10).
+14. **The rules change the systems, not anyone's existing print** (2026-12-15). Registration and refinement build
+    new prints by them; prints already in use are not judged, flagged or replaced because of them. Not yet: any later
+    review of existing prints is the owner's call.
 
 ## Claude's calls (proposed, not yet approved)
 
@@ -52,8 +55,6 @@ decisions come first, then Claude's own calls, which the owner can overturn whil
 
 ## Open
 
-- What happens to a finger whose current SourceAFIS print fails the new rules when refinement can't build one that
-  passes. The owner decides after seeing how many of today's prints fail the rules.
 - How far back resemblance looks at other people's scans (13). The replay used every confirmed scan kept so far.
 - Where the shared rules live, so the clock and the backend apply one copy.
 - The SourceAFIS values of the bars, from a replay of production scans and prints.
