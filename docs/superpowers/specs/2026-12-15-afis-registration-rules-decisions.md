@@ -35,17 +35,25 @@ decisions come first, then Claude's own calls, which the owner can overturn whil
     its numbers.
 12. **With the switch on SourceAFIS, registration runs the SourceAFIS rules only** (2026-12-15): no bozorth3 scoring
     of presses. The bozorth3 print is still saved from the same presses.
+13. **Resemblance is judged against other people's prints and their confirmed scans, at a bar of 35** (2026-12-15),
+    extending 6 to the scans of the same SourceAFIS-covered fingers. The owner's reasoning: saved scans show each
+    finger's day-to-day spread, so an outlier that could climb past the match bar is visible directly, and a 5-point
+    cushion below it is enough. A replay showed different people's scans can resemble each other past the match bar
+    while scoring well under it against either print, so a check against prints alone misses them. Confirmed scans are
+    those refinement trusts: matched, punched by the picked employee, uncorrected. Applies to registration presses and
+    to refinement's candidates alike (2, 10).
 
 ## Claude's calls (proposed, not yet approved)
 
 1. With the switch on the old matcher, registration runs today's bozorth3 rules and settings unchanged, as part of
    keeping the old system whole (7).
+2. Each scan gets its SourceAFIS template saved when it is taken, so checking presses against everyone's scans (13)
+   doesn't re-extract hundreds of images at every registration.
 
 ## Open
 
 - What happens to a finger whose current SourceAFIS print fails the new rules when refinement can't build one that
   passes. The owner decides after seeing how many of today's prints fail the rules.
-- How resemblance is judged: against other people's prints only, or also against their confirmed scans, which show
-  each finger's day-to-day spread (the owner's idea, 2026-12-15).
+- How far back resemblance looks at other people's scans (13). The replay used every confirmed scan kept so far.
 - Where the shared rules live, so the clock and the backend apply one copy.
 - The SourceAFIS values of the bars, from a replay of production scans and prints.
