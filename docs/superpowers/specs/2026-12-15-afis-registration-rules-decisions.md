@@ -65,6 +65,16 @@ decisions come first, then Claude's own calls, which the owner can overturn whil
 4. Every score in the rules is the higher of the two directions, as the replay that set the bars scored them.
 5. Refinement keeps replacing a finger's print when a run builds a different passing set, as today; only its choice of
    scans follows the rules. Put to the owner 2026-12-16 and not corrected.
+6. Scan pairs never flag a print for re-registration (a scan isn't part of one) but always count toward cases A and C.
+7. Refinement's run results count skipped candidates by reason, so the owner can see how often scans miss the rules.
+8. If a press's scoring passes 3 s on the dev clock, the owner hears before any score direction is dropped.
+9. The backend keeps the template table in step every 5 minutes.
+10. Case B judges and flags any active version, whether it was built from presses or from scans.
+11. Refinement decides which pairs count the way registration does, so a stray template in someone else's print can't
+    block a person's refinement.
+12. The template table's `fingerprint_id` has no foreign key, so a re-registered finger's scans keep screening as today.
+13. Only people the clocks match against count as another person: the clock's gallery on the clock, active employees on
+    the backend.
 
 ## Open
 
