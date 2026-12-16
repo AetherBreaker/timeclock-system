@@ -213,9 +213,9 @@ One set of `config.settings` columns serves both the clock and the backend (D10,
 | `afis_centre_tolerance` | int | 80 |
 | `afis_min_detail_points` | int | 15 |
 | `afis_max_detail_points` | int | 80 |
-| `afis_agreement_bar` | real | 40 |
+| `afis_agreement_bar` | double precision | 40 |
 | `afis_agreement_needed` | int | 1 |
-| `afis_resemblance_bar` | real | 35 |
+| `afis_resemblance_bar` | double precision | 35 |
 | `afis_resemblance_days` | int | 28 |
 
 - `afis_resemblance_days` (D18, C16) is how far back the scan check looks. 0 turns the scan check off and leaves
@@ -240,10 +240,10 @@ timeclock-afis: callers measure and score, and the module decides. It holds:
   the clock's `registration.py`.
   - The session takes the bars instead of `Settings`.
   - It takes scan pairs alongside print pairs (§4.2).
-  - Press data stays measurements and scores. The clock keeps its capture payloads (the bozorth3 probe, the image, the
-    SourceAFIS template) itself, by press id.
-- **Refinement's selection:** the candidate check and the agreement-drop loop of §4.3. The backend keeps its week pool
-  and greedy pick.
+  - Press data is measurements and scores. Each press also carries its capture payload (the bozorth3 probe, the image,
+    the SourceAFIS template) as an opaque value the module never reads.
+- **Refinement's selection:** the candidate check (press checks, then which pairs count). The backend keeps its week
+  pool, greedy pick and the agreement-drop loop of §4.3, which uses the module's agreement check.
 
 Everything the clock's `registration.py` decides moves into this module. The clock keeps capture, scoring and the
 screens.
@@ -252,13 +252,15 @@ screens.
 
 - **Settings:** the columns of §4.4. The clock's settings select gains them.
 - **`afis_scan_templates`:** one row per confirmed scan, of any finger, covered or not, with these columns:
-  - `scan_id`, the primary key, referencing `fingerprint_scans` on delete cascade;
+  - `id`, the scan's id: the primary key, referencing `fingerprint_scans` on delete cascade. It is named `id` because
+    the change-notify trigger reads that column;
   - `fingerprint_id`, with no foreign key, as in `fingerprint_scans` (C12). A re-registered or removed finger's scans
     stay, so they keep screening other people's new versions as they do today. Resemblance only looks at fingers with
     an active version, so it ignores them;
   - `employee_id`;
   - `at`;
-  - `template`, which is biometric.
+  - `template`, which is biometric. It is null when SourceAFIS can't read the scan's image, so the upkeep never tries
+    that scan again.
 
   It has a change-notify trigger like `afis_prints`. The clock role may select from it; the backend writes it. The
   editor role gets nothing.
