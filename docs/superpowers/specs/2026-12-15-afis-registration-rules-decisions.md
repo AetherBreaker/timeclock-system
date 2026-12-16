@@ -52,6 +52,12 @@ decisions come first, then Claude's own calls, which the owner can overturn whil
     shared logic and which holds the settings. Rejected: timeclock-afis (a faithful SourceAFIS port, where policy and
     settings types don't belong, and every rule change would be a Rust release) and a new package (another repo and
     release chain for little code).
+17. **Registration's speed is reported before the work goes on** (2026-12-16). As soon as a press's scoring time is
+    measured on the dev clock, the work stops and the measure goes to the owner, whatever it is.
+18. **How far back resemblance looks at scans is a setting**, tuneable for performance (2026-12-16).
+19. **Refinement is a targeted tool** (2026-12-16), mostly for resolving problem cases. A run works only on the fingers
+    it is pointed at. It never defaults to everyone, and never runs on everyone regardless of whether their print is
+    fine.
 
 ## Claude's calls (proposed, not yet approved)
 
@@ -61,13 +67,14 @@ decisions come first, then Claude's own calls, which the owner can overturn whil
    mirror like the prints. A registration then checks against everyone's scans from its own store, offline too, without
    extracting images; the backend, not the clock, knows when a correction takes a scan out of the confirmed set.
    Replaces the earlier call that the clock saves each scan's template when it takes it.
-3. Resemblance looks at every confirmed scan the scan log still holds (28 days), as the replay did.
+3. Resemblance looks at every confirmed scan the scan log still holds (28 days), as the replay did. Now the default of
+   the setting in 18.
 4. Every score in the rules is the higher of the two directions, as the replay that set the bars scored them.
-5. Refinement keeps replacing a finger's print when a run builds a different passing set, as today; only its choice of
-   scans follows the rules. Put to the owner 2026-12-16 and not corrected.
+5. Refinement keeps replacing a targeted finger's print when a run builds a different passing set, as today; only its
+   choice of scans follows the rules. Put to the owner 2026-12-16 and not corrected.
 6. Scan pairs never flag a print for re-registration (a scan isn't part of one) but always count toward cases A and C.
 7. Refinement's run results count skipped candidates by reason, so the owner can see how often scans miss the rules.
-8. If a press's scoring passes 3 s on the dev clock, the owner hears before any score direction is dropped.
+8. Superseded by 17: the measure goes to the owner whatever it is.
 9. The backend keeps the template table in step every 5 minutes.
 10. Case B judges and flags any active version, whether it was built from presses or from scans.
 11. Refinement decides which pairs count the way registration does, so a stray template in someone else's print can't
@@ -75,6 +82,12 @@ decisions come first, then Claude's own calls, which the owner can overturn whil
 12. The template table's `fingerprint_id` has no foreign key, so a re-registered finger's scans keep screening as today.
 13. Only people the clocks match against count as another person: the clock's gallery on the clock, active employees on
     the backend.
+14. A refine run names its fingers, each by employee and finger; it may name several, and uncovered fingers too. A run
+    naming none is refused. A held finger stays skipped even when named, until its hold is cleared.
+15. The weekly refine run goes (19 makes a run over everyone wrong). The backend stops scheduling it and the clocks stop
+    reading `afis_refine_weekly`; a later migration drops the column once no clock reads it.
+16. The resemblance window setting (18) is `afis_resemblance_days`, default 28. 0 turns the scan check off; the log
+    keeps 28 days, so more counts as 28. It applies on the clock and in refinement alike (10).
 
 ## Open
 
