@@ -14,6 +14,7 @@ import uvicorn
 from aeth_ext.errors import alert, install_loop_exception_handler
 from aeth_ext.errors.shutdown import ShutdownPhase, register_for_shutdown
 from nicegui import app, ui
+from timeclock_schema.enums import FingerprintMatcher
 from timeclock_schema.print_rules import Bars
 
 # First party imports
@@ -101,7 +102,7 @@ def serve(project_name: str) -> None:  # noqa: C901, PLR0915 - one linear wiring
     if loop is not None:
       loop.call_soon_threadsafe(lambda: keep("Scanner event", controller.on_scanner_event(ev)))
 
-  scanner = Scanner(reader, post, matching=FprintMatching(), afis=SourceAfisScorer())
+  scanner = Scanner(reader, post, matching=FprintMatching(), afis=SourceAfisScorer(), scans=clock.afis_scans)
   sync = DatabaseSync(clock, store, settings.conninfo(), alert=send_alert)
   controller = KioskController(clock, scanner, tz=settings.tz, status_dir=settings.status_dir)
 
@@ -117,7 +118,8 @@ def serve(project_name: str) -> None:  # noqa: C901, PLR0915 - one linear wiring
     rules = MatchRules(
       s.fingerprint_match_margin, s.fingerprint_match_min_score, s.fingerprint_matcher, s.afis_match_min_score, s.afis_match_margin
     )
-    scanner.set_gallery(prints, afis, rules, Bars.bozorth3(s), s.afis_resemblance_days)
+    bars = Bars.bozorth3(s) if s.fingerprint_matcher is FingerprintMatcher.OLD else Bars.sourceafis(s)
+    scanner.set_gallery(prints, afis, rules, bars, s.afis_resemblance_days)
 
   async def tick_forever() -> None:
     # An app task, not a page timer, so business hours drive the reader with no browser connected.

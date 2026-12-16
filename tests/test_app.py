@@ -31,6 +31,7 @@ NY = ZoneInfo("America/New_York")
 NEW_MARGIN = 7
 NEW_MIN_SCORE = 50
 NEW_BAR = 33
+NEW_AFIS_BAR = 30.5
 NEW_DAYS = 14
 NEW_AFIS_MIN = 35.5
 NEW_AFIS_MARGIN = 4.0
@@ -160,15 +161,16 @@ async def test_a_failing_startup_shuts_the_clock_down(wired: dict[str, Any]) -> 
 def wired_scanner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, Any]]:
   RecordingClock.instances.clear()
   scanner, sync = FakeScanner(), FakeSync()
+  scanner_kwargs: dict[str, object] = {}
   patches = {
     "Clock": RecordingClock,
-    "Scanner": lambda *_a, **_k: scanner,
+    "Scanner": lambda *_a, **kwargs: scanner_kwargs.update(kwargs) or scanner,
     "DatabaseSync": lambda *_a, **_k: sync,
     "heartbeat_loop": lambda *_a, **_k: asyncio.Event().wait(),
   }
   serving = serve_with(tmp_path, monkeypatch, patches)
   captured = next(serving)
-  yield {**captured, "scanner": scanner, "sync": sync, "clock": RecordingClock.instances[0]}
+  yield {**captured, "scanner": scanner, "scanner_kwargs": scanner_kwargs, "sync": sync, "clock": RecordingClock.instances[0]}
   next(serving, None)  # runs serve_with's teardown, which closes the store
 
 
@@ -190,7 +192,8 @@ async def test_a_settings_change_reaches_the_scanner_margin_minimum_and_bar(wire
   new = Settings(
     fingerprint_match_margin=NEW_MARGIN,
     fingerprint_match_min_score=NEW_MIN_SCORE,
-    registration_resemblance_bar=NEW_BAR,
+    registration_resemblance_bar=NEW_BAR,  # not handed over: the SourceAFIS rules judge by the afis_* bars
+    afis_resemblance_bar=NEW_AFIS_BAR,
     fingerprint_matcher=FingerprintMatcher.SOURCEAFIS,
     afis_match_min_score=NEW_AFIS_MIN,
     afis_match_margin=NEW_AFIS_MARGIN,
@@ -199,8 +202,19 @@ async def test_a_settings_change_reaches_the_scanner_margin_minimum_and_bar(wire
   clock._store.set_settings(new)
   clock.notify_changed({"settings"})
   await invoke_like_nicegui(lambda: None)  # the gallery refresh is a task
-  assert scanner.rules_and_bar() == (NEW_MARGIN, NEW_MIN_SCORE, FingerprintMatcher.SOURCEAFIS, NEW_AFIS_MIN, NEW_AFIS_MARGIN, NEW_BAR)
-  assert scanner.galleries[-1][3:] == (Bars.bozorth3(new), NEW_DAYS)
+  assert scanner.rules_and_bar() == (
+    NEW_MARGIN,
+    NEW_MIN_SCORE,
+    FingerprintMatcher.SOURCEAFIS,
+    NEW_AFIS_MIN,
+    NEW_AFIS_MARGIN,
+    NEW_AFIS_BAR,
+  )
+  assert scanner.galleries[-1][3:] == (Bars.sourceafis(new), NEW_DAYS)
+
+
+def test_the_scanner_loads_scans_from_the_clock(wired_scanner: dict[str, Any]) -> None:
+  assert wired_scanner["scanner_kwargs"]["scans"] == wired_scanner["clock"].afis_scans
 
 
 async def test_a_slow_gallery_read_never_puts_older_settings_back(
