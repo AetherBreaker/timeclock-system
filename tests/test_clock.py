@@ -31,7 +31,17 @@ from timeclock_schema.enums import (
   ScanOutcome,
   ScanResult,
 )
-from timeclock_schema.models import AfisPrint, Employee, Fingerprint, FingerprintScan, Punch, PunchCorrection, RuleRow, Settings
+from timeclock_schema.models import (
+  AfisPrint,
+  AfisScanTemplate,
+  Employee,
+  Fingerprint,
+  FingerprintScan,
+  Punch,
+  PunchCorrection,
+  RuleRow,
+  Settings,
+)
 from timeclock_schema.shifts import EmployeeState
 
 # First party imports
@@ -52,7 +62,7 @@ from timeclock_system.store import LocalStore
 
 if TYPE_CHECKING:
   # Standard library imports
-  from collections.abc import Iterator
+  from collections.abc import Iterator, Sequence
 
   # Third party imports
   from timeclock_schema.rules import RuleContext
@@ -1027,3 +1037,68 @@ async def test_an_unreadable_version_is_skipped(env: Env, caplog: pytest.LogCapt
   bad = [r for r in caplog.records if str(versions[0].id) in r.getMessage()]
   assert len(bad) == 1  # remembered, not retried on every refresh
   assert "not a template" not in caplog.text
+
+
+def put_scan_templates(env: Env, ages: Sequence[float], names: Sequence[str] = ("ridges-0a",)) -> list[AfisScanTemplate]:
+  rows = [
+    AfisScanTemplate(
+      id=uuid4(),
+      fingerprint_id=uuid4(),
+      employee_id=2,
+      at=env.now - timedelta(days=age),
+      template=SecretBytes(Template.from_image(ridge_image(names[i % len(names)]).data, 384, 290, SCAN_DPI).to_bytes()),
+    )
+    for i, age in enumerate(ages)
+  ]
+  for row in rows:
+    env.store.upsert_afis_scan_template(row)
+  return rows
+
+
+def test_afis_scans_window(env: Env) -> None:
+  rows = put_scan_templates(env, [27, 10, 1])
+  assert env.clock.afis_scans(0) == []
+  assert [s.scan_id for s in env.clock.afis_scans(5)] == [rows[2].id]
+  assert [s.scan_id for s in env.clock.afis_scans(40)] == [r.id for r in rows]  # capped at the 28 days kept
+  first = env.clock.afis_scans(28)[0]
+  assert (first.fingerprint_id, first.employee_id) == (rows[0].fingerprint_id, 2)
+  assert Matcher(first.template).match(first.template) > 0
+
+
+def test_afis_scans_drops_rows_past_the_retention(env: Env) -> None:
+  rows = put_scan_templates(env, [29, 3])
+  assert [s.scan_id for s in env.clock.afis_scans(40)] == [rows[1].id]
+  assert [r.id for r in env.store.afis_scan_templates(env.now - timedelta(days=60))] == [rows[1].id]
+
+
+def test_afis_scans_skips_a_null_template(env: Env) -> None:
+  [row] = put_scan_templates(env, [2])
+  env.store.upsert_afis_scan_template(row.model_copy(update={"id": uuid4(), "template": None}))
+  assert [s.scan_id for s in env.clock.afis_scans(7)] == [row.id]
+
+
+def test_afis_scans_logs_an_unreadable_template_once(env: Env, caplog: pytest.LogCaptureFixture) -> None:
+  [good] = put_scan_templates(env, [2])
+  bad = good.model_copy(update={"id": uuid4(), "template": SecretBytes(b"not a template")})
+  env.store.upsert_afis_scan_template(bad)
+  for _ in range(2):
+    assert [s.scan_id for s in env.clock.afis_scans(7)] == [good.id]
+  assert len([r for r in caplog.records if str(bad.id) in r.getMessage()]) == 1
+  assert "not a template" not in caplog.text
+
+
+def test_afis_scans_reuses_deserialized_templates(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+  rows = put_scan_templates(env, [1, 2], ["ridges-0a", "ridges-1a"])
+  calls: list[bytes] = []
+  real = Template.from_bytes
+
+  def counting(data: bytes) -> Template:
+    calls.append(data)
+    return real(data)
+
+  monkeypatch.setattr("timeclock_system.clock.Template.from_bytes", counting)
+  first = env.clock.afis_scans(7)
+  again = env.clock.afis_scans(7)
+  assert len(calls) == len(rows)
+  assert [a.template for a in again] == [f.template for f in first]
+  assert all(a.template is f.template for a, f in zip(again, first, strict=True))

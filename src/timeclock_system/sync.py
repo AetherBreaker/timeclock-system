@@ -20,6 +20,7 @@ from psycopg.rows import DictRow, dict_row
 from psycopg.types.json import Jsonb
 from timeclock_schema.models import (
   AfisPrint,
+  AfisScanTemplate,
   BusinessHours,
   Employee,
   Fingerprint,
@@ -59,13 +60,15 @@ _SELECT: Final[dict[str, LiteralString]] = {
     "fingerprint_match_min_score, registration_min_detail_points, registration_max_detail_points, registration_centre_tolerance, "
     "registration_agreement_bar, registration_agreement_needed, registration_resemblance_bar, fingerprint_matcher, "
     "afis_match_min_score, afis_match_margin, afis_refine_wait_days, afis_refine_scans, afis_refine_screen_bar, "
-    "afis_refine_weekly FROM config.settings"
+    "afis_centre_tolerance, afis_min_detail_points, afis_max_detail_points, afis_agreement_bar, afis_agreement_needed, "
+    "afis_resemblance_bar, afis_resemblance_days FROM config.settings"
   ),
   "punches": "SELECT id, employee_id, kind, at, instance_id, automatic, received_at, db_login FROM punches",
   "punch_corrections": "SELECT id, punch_id, action, new_at, new_kind, note, recorded_at FROM punch_corrections",
   "fingerprints": "SELECT id, employee_id, finger, template, registered_at, instance_id, db_login FROM fingerprints",
   # Only the active version is mirrored; a swap notifies both rows, and the one now inactive drops out of the by-id fetch.
   "afis_prints": "SELECT id, fingerprint_id, templates, source, active, built_at, instance_id FROM afis_prints WHERE active",
+  "afis_scan_templates": "SELECT id, fingerprint_id, employee_id, at, template FROM afis_scan_templates",
 }
 # Every employee's punches before the window with no clock-out at or after them: an open shift's tail, however old, so a
 # shift begun at another clock while this one was offline across Monday 00:00 still offers a clock-out (§6.6 step 3).
@@ -81,6 +84,7 @@ _CHANGE_NAME: Final[dict[str, ChangeTable]] = {
   "rules": "rules",
   "fingerprints": "fingerprints",
   "afis_prints": "fingerprints",  # the gallery rebuilds on a print change, and the SourceAFIS side rides on it
+  "afis_scan_templates": "afis_scan_templates",
   "punches": "punches",
   "punch_corrections": "punch_corrections",
   "config.business_hours": "business_hours",
@@ -284,6 +288,7 @@ class DatabaseSync:
     hours = await self._fetch(conn, BusinessHours, _SELECT["config.business_hours"])
     fingerprints = await self._fetch(conn, Fingerprint, _SELECT["fingerprints"])
     afis_prints = await self._fetch(conn, AfisPrint, _SELECT["afis_prints"])
+    scan_templates = await self._fetch(conn, AfisScanTemplate, _SELECT["afis_scan_templates"])
     settings = await self._fetch(conn, Settings, _SELECT["config.settings"])
 
     def store_all() -> None:
@@ -299,6 +304,7 @@ class DatabaseSync:
       self._store.replace_table("business_hours", hours)
       self._store.replace_db_fingerprints(fingerprints)
       self._store.replace_db_afis_prints(afis_prints)
+      self._store.replace_afis_scan_templates(scan_templates)
       self._store.set_settings(settings[0] if settings else Settings())
 
     await asyncio.to_thread(store_all)
@@ -504,7 +510,7 @@ class DatabaseSync:
       return
     self._clock.notify_changed({change})
 
-  async def _apply_row(self, conn: AsyncConnection[DictRow], table: str, row_id: str) -> bool:  # noqa: PLR0912  # one branch per mirrored table
+  async def _apply_row(self, conn: AsyncConnection[DictRow], table: str, row_id: str) -> bool:  # noqa: C901, PLR0912  # one branch per mirrored table
     """Mirror or delete the one row a notification names; False if it's ignored. Split out of `_apply` for C901."""
     by_id = _SELECT[table] + " WHERE id = %(id)s"  # afis_prints builds its own: its SELECT already has a WHERE
     if table in _ROW_MIRRORED:
@@ -532,6 +538,12 @@ class DatabaseSync:
         await asyncio.to_thread(self._store.upsert_db_afis_print, versions[0])
       else:
         await asyncio.to_thread(self._store.delete_afis_print, UUID(row_id))
+    elif table == "afis_scan_templates":
+      scans = await self._fetch(conn, AfisScanTemplate, by_id, id=UUID(row_id))
+      if scans:
+        await asyncio.to_thread(self._store.upsert_afis_scan_template, scans[0])
+      else:
+        await asyncio.to_thread(self._store.delete_afis_scan_template, UUID(row_id))
     else:  # fingerprints
       fingerprints = await self._fetch(conn, Fingerprint, by_id, id=UUID(row_id))
       if fingerprints:

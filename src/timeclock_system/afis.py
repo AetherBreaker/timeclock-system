@@ -40,6 +40,16 @@ class AfisGalleryPrint:
 
 
 @dataclass(frozen=True, slots=True)
+class AfisScan:
+  """One confirmed scan of the last `SCAN_DAYS` days, read as a SourceAFIS template: what a new press is screened against."""
+
+  scan_id: UUID
+  fingerprint_id: UUID
+  employee_id: int
+  template: Template
+
+
+@dataclass(frozen=True, slots=True)
 class AfisScored:
   """A covered print with its SourceAFIS score for one scan."""
 
