@@ -48,15 +48,24 @@ decisions come first, then Claude's own calls, which the owner can overturn whil
 15. **The SourceAFIS bars** (2026-12-16), from a replay of production scans and prints: a press's detail points must
     centre within 80 px; it must have 15 to 80 detail points; each kept press needs at least 1 other press scoring 40
     or more against it. Resemblance's bar is 35 (13).
+16. **The shared rules live in timeclock-schema** (2026-12-16), which the clock and the backend already import for
+    shared logic and which holds the settings. Rejected: timeclock-afis (a faithful SourceAFIS port, where policy and
+    settings types don't belong, and every rule change would be a Rust release) and a new package (another repo and
+    release chain for little code).
 
 ## Claude's calls (proposed, not yet approved)
 
 1. With the switch on the old matcher, registration runs today's bozorth3 rules and settings unchanged, as part of
    keeping the old system whole (7).
-2. Each scan gets its SourceAFIS template saved when it is taken, so checking presses against everyone's scans (13)
-   doesn't re-extract hundreds of images at every registration.
+2. The backend keeps a table of confirmed scans' SourceAFIS templates, extracted from their images, which the clocks
+   mirror like the prints. A registration then checks against everyone's scans from its own store, offline too, without
+   extracting images; the backend, not the clock, knows when a correction takes a scan out of the confirmed set.
+   Replaces the earlier call that the clock saves each scan's template when it takes it.
+3. Resemblance looks at every confirmed scan the scan log still holds (28 days), as the replay did.
+4. Every score in the rules is the higher of the two directions, as the replay that set the bars scored them.
+5. Refinement keeps replacing a finger's print when a run builds a different passing set, as today; only its choice of
+   scans follows the rules. Put to the owner 2026-12-16 and not corrected.
 
 ## Open
 
-- How far back resemblance looks at other people's scans (13). The replay used every confirmed scan kept so far.
-- Where the shared rules live, so the clock and the backend apply one copy.
+Nothing.
