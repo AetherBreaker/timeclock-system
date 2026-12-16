@@ -105,7 +105,7 @@ async def test_operations_run(pg: Pg) -> None:
   ]
   flips = [line for line in statements if "fingerprint_matcher =" in line]
   assert flips[0].endswith("'old';")  # the emergency line comes first
-  assert sum("<" in line for line in statements) == 4  # noqa: PLR2004  # find, undo, clear a hold, waiting days
+  assert sum("<" in line for line in statements) == 6  # noqa: PLR2004  # refine, find, undo, clear a hold, waiting days, scan window
   fingerprint_id = await seed_print(pg, await seed_employee(pg, "Ann"))
   with psycopg.connect(pg.admin_dsn) as conn:
     conn.execute(
@@ -125,5 +125,7 @@ async def test_operations_run(pg: Pg) -> None:
         if "ILIKE" in line:
           found = cur.fetchall()
       assert [(r["id"], r["covered"], r["held"]) for r in found] == [(fingerprint_id, True, False)]
-      settings = cur.execute("SELECT fingerprint_matcher, afis_refine_weekly, afis_refine_wait_days FROM config.settings").fetchone()
-      assert settings == {"fingerprint_matcher": "sourceafis_any", "afis_refine_weekly": False, "afis_refine_wait_days": 3}
+      settings = cur.execute(
+        "SELECT fingerprint_matcher, afis_refine_wait_days, afis_resemblance_days FROM config.settings"
+      ).fetchone()
+      assert settings == {"fingerprint_matcher": "sourceafis_any", "afis_refine_wait_days": 3, "afis_resemblance_days": 3}
