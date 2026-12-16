@@ -56,7 +56,7 @@ from timeclock_system.clock import (
   check_new_pin,
   normalize_phone,
 )
-from timeclock_system.matching import GalleryPrint
+from timeclock_system.matching import GalleryPrint, PressData
 from timeclock_system.scanner import ScanReport, ScoredPrint
 from timeclock_system.store import LocalStore
 
@@ -453,7 +453,7 @@ def ridge_image(name: str) -> ScanImage:
 
 async def test_registration_builds_a_sourceafis_print(env: Env) -> None:
   images = [ridge_image("ridges-0a"), None, ScanImage(b"short", 384, 290), ridge_image("ridges-2a")]  # one missing, one unusable
-  f = await env.clock.register_fingerprint(1, b"tmpl", Finger.LEFT_INDEX, press_images=images)
+  f = await env.clock.register_fingerprint(1, b"tmpl", Finger.LEFT_INDEX, presses=[PressData(b"p", image) for image in images])
   [v] = env.store.afis_prints()
   assert (v.fingerprint_id, v.source, v.active, v.built_at, v.instance_id) == (f.id, AfisPrintSource.REGISTRATION, True, T, "dev")
   assert len(v.templates) == 2  # noqa: PLR2004
@@ -484,22 +484,38 @@ async def test_registration_survives_a_sourceafis_failure(env: Env, monkeypatch:
     return real(pixels, width, height, dpi)
 
   monkeypatch.setattr("timeclock_system.clock.Template.from_image", flaky)
-  f = await env.clock.register_fingerprint(1, b"tmpl", Finger.LEFT_INDEX, press_images=images)
+  presses = [PressData(b"p", image) for image in images]
+  f = await env.clock.register_fingerprint(1, b"tmpl", Finger.LEFT_INDEX, presses=presses)
   assert env.store.unsynced_fingerprints() == [(f, None)]
   [v] = env.store.afis_prints()
   assert len(v.templates) == 2  # noqa: PLR2004
   assert [i.image.get_secret_value() for i in env.store.afis_print_images(v.id)] == [images[0].data, images[2].data]
   calls.clear()
   monkeypatch.setattr("timeclock_system.clock.Template.from_image", lambda *_a, **_k: (_ for _ in ()).throw(_Panic()))
-  g = await env.clock.register_fingerprint(1, b"tmpl2", Finger.RIGHT_THUMB, press_images=images)
+  g = await env.clock.register_fingerprint(1, b"tmpl2", Finger.RIGHT_THUMB, presses=presses)
   assert g.id in {fp.id for fp, _ in env.store.unsynced_fingerprints()}  # ordered by id, so not necessarily last
   assert [x.fingerprint_id for x in env.store.afis_prints()] == [f.id]
 
 
 async def test_registration_without_images_builds_none(env: Env) -> None:
-  await env.clock.register_fingerprint(1, b"tmpl", Finger.LEFT_INDEX, press_images=[None, ScanImage(b"short", 384, 290)])
+  presses = [PressData(b"p", None), PressData(b"p", ScanImage(b"short", 384, 290))]
+  await env.clock.register_fingerprint(1, b"tmpl", Finger.LEFT_INDEX, presses=presses)
   assert env.store.afis_prints() == []
   assert env.store.unsynced_fingerprints() != []
+
+
+async def test_register_fingerprint_reuses_press_templates(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+  # A press the session already extracted keeps its template, even one without an image (stored with no image row).
+  images = [ridge_image("ridges-0a"), ridge_image("ridges-2a")]
+  templates = [Template.from_image(i.data, i.width, i.height, SCAN_DPI) for i in images]
+  extracted: list[int] = []
+  monkeypatch.setattr("timeclock_system.clock.Template.from_image", lambda *_a, **_k: extracted.append(1))
+  presses = [PressData(b"p0", images[0], templates[0]), PressData(b"p1", None, templates[1]), PressData(b"p2", None)]
+  await env.clock.register_fingerprint(1, b"tmpl", Finger.LEFT_INDEX, presses=presses)
+  assert extracted == []
+  [v] = env.store.afis_prints()
+  assert [t.get_secret_value() for t in v.templates] == [t.to_bytes() for t in templates]
+  assert [(i.position, i.image.get_secret_value()) for i in env.store.afis_print_images(v.id)] == [(0, images[0].data)]
 
 
 async def test_register_fingerprint_logs_an_add(env: Env) -> None:

@@ -15,19 +15,24 @@ from uuid import UUID  # noqa: TC003  # the dataclass annotation is evaluated at
 
 # Third party imports
 from timeclock_schema.enums import Finger  # noqa: TC002  # the dataclass annotation is evaluated at runtime
-
-# First party imports
-from timeclock_system.registration import OtherPrint, Press
+from timeclock_schema.print_rules import OtherPrint, Press, off_centre
 
 if TYPE_CHECKING:
   # Standard library imports
   from collections.abc import Callable, Sequence
 
+  # Third party imports
+  from timeclock_afis import Template
+
   # First party imports
   from timeclock_system.afis import ScanImage
-  from timeclock_system.registration import Minutiae
 
 LOGGER = logging.getLogger(__name__)
+
+WINDOW: Final = (384, 290)  # the uru4000's image in pixels; minutiae are NIST coordinates (y up from the bottom edge)
+
+type Minutiae = tuple[tuple[int, int, int], ...]
+"""A press's detail points: (x, y, theta)."""
 
 # Matcher threads per registration: fixed from bozorth3's measured memory per thread (46.9 MB in timeclock-extras'
 # thread_tests.py.in and on timeclock-dev's gallery, scripts/matcher_check.py), so all of them together stay under
@@ -46,6 +51,15 @@ class GalleryPrint:
   employee_id: int
   template: bytes = field(repr=False)  # R15: keep the template out of tracebacks and alerts
   finger: Finger
+
+
+@dataclass(frozen=True)
+class PressData:
+  """A registration press's capture, which the rules never read: a `Press`'s payload. R15: all of it is biometric."""
+
+  probe: bytes = field(repr=False)  # the single-press print a template is merged from
+  image: ScanImage | None = field(repr=False)  # the raw scan, for the SourceAFIS print
+  template: Template | None = field(default=None, repr=False)  # its SourceAFIS template, if scoring extracted one
 
 
 class CancelToken(Protocol):
@@ -96,12 +110,11 @@ class _Job:
 class _Pending:
   """A press whose jobs aren't all back yet."""
 
-  probe: bytes = field(repr=False)  # R15
-  image: ScanImage | None = field(default=None, repr=False)  # R15
+  data: PressData
   gallery_left: int = 0
   minutiae: Minutiae | None = field(default=None, repr=False)  # R15
   vs_session: dict[int, int] | None = None
-  vs_gallery: dict[UUID, tuple[int, ...]] = field(default_factory=dict)
+  vs_prints: dict[UUID, tuple[int, ...]] = field(default_factory=dict)
   resembled: dict[UUID, OtherPrint] = field(default_factory=dict, repr=False)  # R15
   awaiting: set[UUID] = field(default_factory=set)  # resembled prints whose agreement is still being worked out
 
@@ -113,9 +126,10 @@ class _Pending:
 class ScoringSession:
   """One registration's scoring on at most `threads` matcher threads, which start with its first press.
 
-  `add` hands over each capture; `deliver` gets each scored `Press` in capture order, and `fail` is called once when
-  `failure_limit` failures have been counted. Both are called from the matcher threads, under the session's lock, so
-  they must only hand the result on (the scanner posts it). After `close`, or after `fail`, neither is called again.
+  `add` hands over each capture; `deliver` gets each scored `Press` in capture order, measured from its decoded detail
+  points and with no scan scores (bozorth3 scores no scans), and `fail` is called once when `failure_limit` failures
+  have been counted. Both are called from the matcher threads, under the session's lock, so they must only hand the
+  result on (the scanner posts it). After `close`, or after `fail`, neither is called again.
 
   A job that raises is retried. A job not back within `deadline` is cancelled through its token (the matcher stops
   itself within one loop step), counted as a failure and retried; a call still running `grace` after its cancel has its
@@ -126,8 +140,8 @@ class ScoringSession:
     self,
     matching: Matching,
     others: Sequence[GalleryPrint],
-    resemblance_bar: int,
-    deliver: Callable[[Press], None],
+    resemblance_bar: float,
+    deliver: Callable[[Press[PressData]], None],
     fail: Callable[[], None],
     *,
     threads: int = MATCHER_THREADS,
@@ -174,7 +188,7 @@ class ScoringSession:
       earlier = tuple(self._probes.items())
       self._probes[press_id] = probe
       chunks = [c for k in range(self._cap) if (c := self._others[k :: self._cap])]
-      self._pending[press_id] = _Pending(probe, image, gallery_left=len(chunks))
+      self._pending[press_id] = _Pending(PressData(probe, image), gallery_left=len(chunks))
       self._order.append(press_id)
       self._jobs.extend(_Job("gallery", press_id, probe, chunk) for chunk in chunks)
       self._jobs.append(_Job("session", press_id, probe, earlier=earlier))
@@ -262,14 +276,15 @@ class ScoringSession:
         if any(len(row) < len(presses) for row in own):
           raise ValueError("a print's press scores are fewer than its presses")
         agreement = tuple(tuple(-1 if i == j else max(own[i][j], own[j][i]) for j in n) for i in n)
-        return OtherPrint(p.print_id, p.employee_id, p.finger, presses, agreement)
+        measures = tuple((len(points), off_centre(points, *WINDOW)) for points in presses)  # as each press's (`_deliver_ready`)
+        return OtherPrint(p.print_id, p.employee_id, p.finger, measures, agreement)
 
   def _record(self, job: _Job, result: object) -> None:
     match job.kind:
       case "gallery":
         pending = self._pending[job.press_id]
         scores: dict[UUID, tuple[int, ...]] = result  # pyright: ignore[reportAssignmentType]  # a gallery job's result
-        pending.vs_gallery.update(scores)
+        pending.vs_prints.update(scores)
         pending.gallery_left -= 1
         for p in job.prints:
           if max(scores[p.print_id], default=-1) < self._bar:
@@ -299,8 +314,18 @@ class ScoringSession:
       press_id = self._order.popleft()
       del self._pending[press_id]
       assert pending.minutiae is not None and pending.vs_session is not None  # `complete` says so
+      points = pending.minutiae
       self._deliver(
-        Press(press_id, pending.minutiae, pending.probe, pending.vs_session, pending.vs_gallery, pending.resembled, pending.image)
+        Press(
+          press_id,
+          len(points),
+          off_centre(points, *WINDOW),
+          pending.vs_session,
+          pending.vs_prints,
+          {},
+          pending.resembled,
+          pending.data,
+        )
       )
 
   def _failed(self, job: _Job, error: Exception) -> None:

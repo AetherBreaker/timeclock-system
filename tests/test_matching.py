@@ -1,5 +1,6 @@
 # Standard library imports
 import gc
+import math
 import threading
 import time
 import weakref
@@ -9,11 +10,11 @@ from uuid import uuid4
 # Third party imports
 import pytest
 from timeclock_schema.enums import Finger
+from timeclock_schema.print_rules import OtherPrint, Press, off_centre
 
 # First party imports
 from timeclock_system.afis import ScanImage
-from timeclock_system.matching import GalleryPrint, ScoringSession
-from timeclock_system.registration import OtherPrint, Press
+from timeclock_system.matching import WINDOW, GalleryPrint, PressData, ScoringSession
 from timeclock_system.scanner import ReaderFailure, ScanCancelled
 
 if TYPE_CHECKING:
@@ -82,11 +83,11 @@ def gallery(n: int) -> list[GalleryPrint]:
 
 class Recorder:
   def __init__(self) -> None:
-    self.delivered: list[Press] = []
+    self.delivered: list[Press[PressData]] = []
     self.failed = 0
     self.cond = threading.Condition()
 
-  def deliver(self, press: Press) -> None:
+  def deliver(self, press: Press[PressData]) -> None:
     with self.cond:
       self.delivered.append(press)
       self.cond.notify_all()
@@ -144,7 +145,7 @@ def test_a_press_keeps_its_image(closing: list[ScoringSession]) -> None:
   s.add(0, b"p0", ScanImage(b"img", 2, 3))
   s.add(1, b"p1", None)
   rec.wait(lambda: len(rec.delivered) == 2)  # noqa: PLR2004
-  assert [p.image for p in rec.delivered] == [ScanImage(b"img", 2, 3), None]
+  assert [p.payload for p in rec.delivered] == [PressData(b"p0", ScanImage(b"img", 2, 3)), PressData(b"p1", None)]
 
 
 def test_a_press_scores_against_the_gallery_and_earlier_presses(closing: list[ScoringSession]) -> None:
@@ -159,8 +160,10 @@ def test_a_press_scores_against_the_gallery_and_earlier_presses(closing: list[Sc
   first, second = rec.delivered
   assert first.vs_session == {}
   assert second.vs_session == {0: 35}  # the higher of both directions
-  assert second.vs_gallery == {a.print_id: (10, 11, 12, 13, 14), b.print_id: (0, 0, 0, 0, 0)}
-  assert (second.probe, second.minutiae) == (b"p1", ((0, 0, 0),))
+  assert second.vs_prints == {a.print_id: (10, 11, 12, 13, 14), b.print_id: (0, 0, 0, 0, 0)}
+  assert second.vs_scans == {}  # bozorth3 scores no scans
+  # Measured from its one detail point, at (0, 0): half the frame's diagonal from its centre.
+  assert (second.payload.probe, second.detail_points, second.off_centre) == (b"p1", 1, math.hypot(WINDOW[0] / 2, WINDOW[1] / 2))
 
 
 def test_resembled_prints_get_their_agreement_once(closing: list[ScoringSession]) -> None:
@@ -179,7 +182,8 @@ def test_resembled_prints_get_their_agreement_once(closing: list[ScoringSession]
   assert set(rec.delivered[0].resembled) == {x.print_id}
   other = rec.delivered[0].resembled[x.print_id]
   assert isinstance(other, OtherPrint)
-  assert (other.employee_id, other.finger, len(other.presses)) == (x.employee_id, x.finger, 5)
+  assert (other.employee_id, other.finger) == (x.employee_id, x.finger)
+  assert other.measures == tuple((1, off_centre(((i, i, i),), *WINDOW)) for i in range(5))  # measured as a press is
   assert other.agreement[0] == (-1, 50, 50, 50, 50)
   assert not any(c[0] == y.template for c in m.calls)  # y never reached the bar
 

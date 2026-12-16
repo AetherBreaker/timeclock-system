@@ -17,10 +17,11 @@ from nicegui.testing import user_simulation
 from pydantic import SecretBytes, SecretStr
 from timeclock_schema.enums import EmployeeRole, Finger, PunchKind
 from timeclock_schema.models import BusinessHours, Employee, Fingerprint, Group, Punch, Settings
+from timeclock_schema.print_rules import PRESSES, Bars, OtherPrint, OtherRef, Press, off_centre
 
 # First party imports
 from timeclock_system.clock import Clock
-from timeclock_system.registration import PRESSES, WINDOW, OtherPrint, OtherRef, Press
+from timeclock_system.matching import WINDOW, PressData
 from timeclock_system.scanner import (
   Captured,
   FingerStatus,
@@ -745,31 +746,35 @@ async def test_host_toast_downloaded_immediate(controller: KioskController, tmp_
 # -- registration's screens -----------------------------------------------------------------------------------------
 
 CAL_PRINT = uuid4()  # one of Cal's prints, as a registration's gallery names it
-RESEMBLANCE_BAR = Settings().registration_resemblance_bar
+BARS = Bars.bozorth3(Settings())
 
 
-def scored_press(press_id: int, *, n: int = 40, like_cal: bool = False) -> Press:
+def scored_press(press_id: int, *, n: int = 40, like_cal: bool = False) -> Press[PressData]:
   """A clean press agreeing with every earlier one; `like_cal` resembles two presses of Cal's print."""
   points = tuple((WINDOW[0] // 2 + d, WINDOW[1] // 2, 0) for k in range(n // 2) for d in (-k - 1, k + 1))
-  return Press(press_id, points, b"probe", dict.fromkeys(range(press_id), 100), {CAL_PRINT: (0, 0, 40, 0, 40)} if like_cal else {})
+  vs_cal = {CAL_PRINT: (0, 0, 40, 0, 40)} if like_cal else {}
+  return Press(
+    press_id, n, off_centre(points, *WINDOW), dict.fromkeys(range(press_id), 100), vs_cal, {}, {}, PressData(b"probe", None)
+  )
 
 
 def cals_print(*, careless: bool = False) -> OtherPrint:
   """Cal's left index; a careless one has 3 of its 5 presses agreeing with no other."""
   failing = {0, 1, 2} if careless else set()
   agreement = tuple(tuple(-1 if i == j else 0 if {i, j} & failing else 100 for j in range(PRESSES)) for i in range(PRESSES))
-  return OtherPrint(CAL_PRINT, 4, Finger.LEFT_INDEX, (scored_press(0).minutiae,) * PRESSES, agreement)
+  clean = scored_press(0)
+  return OtherPrint(CAL_PRINT, 4, Finger.LEFT_INDEX, ((clean.detail_points, clean.off_centre),) * PRESSES, agreement)
 
 
 def gallery(*others: OtherPrint) -> RegisterGallery:
-  """A register session's gallery as the scanner posts it: the other prints by identity, and the default bar."""
-  return RegisterGallery(tuple(OtherRef(o.print_id, o.employee_id, o.finger) for o in others), RESEMBLANCE_BAR)
+  """A register session's gallery as the scanner posts it: the other prints by identity, and the default bars."""
+  return RegisterGallery(tuple(OtherRef(o.print_id, o.employee_id, o.finger) for o in others), BARS)
 
 
-async def pressed(controller: KioskController, p: Press, *others: OtherPrint) -> None:
+async def pressed(controller: KioskController, p: Press[PressData], *others: OtherPrint) -> None:
   """A press as the scanner posts it: captured, then scored, carrying the `others` it scores the bar against."""
   await controller.on_scanner_event(Captured(p.press_id))
-  resembled = {o.print_id: o for o in others if max(p.vs_gallery.get(o.print_id, ()), default=-1) >= RESEMBLANCE_BAR}
+  resembled = {o.print_id: o for o in others if max(p.vs_prints.get(o.print_id, ()), default=-1) >= BARS.resemblance_bar}
   await controller.on_scanner_event(Pressed(replace(p, resembled=resembled)))
 
 

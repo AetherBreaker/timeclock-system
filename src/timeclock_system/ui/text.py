@@ -8,10 +8,8 @@ from typing import TYPE_CHECKING, Final
 
 # Third party imports
 from timeclock_schema.enums import Finger, PunchKind
+from timeclock_schema.print_rules import Failure
 from timeclock_schema.shifts import EmployeeState
-
-# First party imports
-from timeclock_system.registration import Failure
 
 if TYPE_CHECKING:
   # Standard library imports

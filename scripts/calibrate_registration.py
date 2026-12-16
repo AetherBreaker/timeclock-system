@@ -1,4 +1,4 @@
-r"""Calibration replay for registration's bars (`registration.py`): run in the image's Python with the patched libfprint.
+r"""Calibration replay for registration's bars (`timeclock_schema.print_rules`): run in the image's Python with the patched libfprint.
 
 Scores every press of every exported print against its own print's other presses and against every other person's
 presses, then prints how candidate bars sort the known-bad prints from the healthy ones. Output is counts and

@@ -67,6 +67,7 @@ if TYPE_CHECKING:
 
   # First party imports
   from timeclock_system.afis import AfisAnswer
+  from timeclock_system.matching import PressData
   from timeclock_system.scanner import ScanReport
   from timeclock_system.store import LocalStore
 
@@ -669,13 +670,14 @@ class Clock:
     *,
     approval: Approval | None = None,
     replaces: UUID | None = None,
-    press_images: Sequence[ScanImage | None] = (),
+    presses: Sequence[PressData] = (),
   ) -> Fingerprint:
     """Store a newly enrolled print as a local, unsynced registration, and log it.
 
-    `replaces` (a re-register) is removed with it; only a first registration goes without `approval`. `press_images` are
-    the merged presses' raw images: those that yield a SourceAFIS template make the finger's active version, stored with
-    them. With none, the finger has no version and only the old matcher covers it.
+    `replaces` (a re-register) is removed with it; only a first registration goes without `approval`. `presses` are the
+    merged presses' captures: each one's SourceAFIS template (the one scoring extracted, else one extracted from its raw
+    image) makes the finger's active version, stored with the images. With none, the finger has no version and only the
+    old matcher covers it.
     """
     now = self._now()
     f = Fingerprint(
@@ -691,16 +693,18 @@ class Clock:
 
     def store() -> None:
       # Extraction is CPU work, so it shares this thread; a failure drops that press (an unusable image) from the version.
-      built: list[tuple[ScanImage, Template]] = []
-      for image in press_images:
-        if image is None:
-          continue
-        try:
-          built.append((image, Template.from_image(image.data, image.width, image.height, SCAN_DPI)))
-        except KeyboardInterrupt, SystemExit:
-          raise
-        except BaseException:  # SourceAFIS may never cost the old print its save; pyo3's PanicException is a BaseException
-          logger.exception("a press image can't make a SourceAFIS template (%dx%d)", image.width, image.height)  # never the bytes
+      built: list[tuple[ScanImage | None, Template]] = []
+      for press in presses:
+        template, image = press.template, press.image
+        if template is None and image is not None:
+          try:
+            template = Template.from_image(image.data, image.width, image.height, SCAN_DPI)
+          except KeyboardInterrupt, SystemExit:
+            raise
+          except BaseException:  # SourceAFIS may never cost the old print its save; pyo3's PanicException is a BaseException
+            logger.exception("a press image can't make a SourceAFIS template (%dx%d)", image.width, image.height)  # never the bytes
+        if template is not None:
+          built.append((image, template))
       self._store.insert_fingerprint(f, origin="local", replaces=replaces)
       if built:
         v = AfisPrint(
@@ -712,9 +716,10 @@ class Clock:
           built_at=now,
           instance_id=self.instance_id,
         )
-        images = [
+        images = [  # at its template's position; a template given without its image has none
           AfisPrintImage(afis_print_id=v.id, position=i, image=SecretBytes(img.data), width=img.width, height=img.height)
           for i, (img, _t) in enumerate(built)
+          if img is not None
         ]
         self._store.insert_afis_print(v, images)
       self._store.insert_fingerprint_change(change)

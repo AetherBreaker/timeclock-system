@@ -20,10 +20,10 @@ from nicegui import app, ui
 # At runtime: NiceGUI inspects a handler's signature before calling it, which evaluates its annotations (_on_key).
 from nicegui.events import KeyEventArguments  # noqa: TC002
 from timeclock_schema.enums import Finger, PunchKind
+from timeclock_schema.print_rules import PRESSES
 from timeclock_schema.shifts import EmployeeState
 
 # First party imports
-from timeclock_system.registration import PRESSES
 from timeclock_system.ui import text
 from timeclock_system.ui.controller import (
   AddEmployeeDetails,

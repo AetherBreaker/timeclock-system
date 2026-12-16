@@ -46,6 +46,7 @@ from timeclock_schema.shifts import EmployeeState
 # First party imports
 from timeclock_system.afis import ScanImage
 from timeclock_system.clock import Approval, Clock, NewEmployee
+from timeclock_system.matching import PressData
 from timeclock_system.scanner import ScanReport
 from timeclock_system.store import LocalStore
 from timeclock_system.sync import DatabaseSync, DbStatus
@@ -802,7 +803,7 @@ async def test_a_registered_print_pushes_the_fingerprint_then_the_version_then_t
   ann = await seed_employee(pg)
   r = await rig()
   pixels = gzip.decompress((Path(__file__).parent / "fixtures" / "afis" / "ridges-0a.raw.gz").read_bytes())
-  f = await r.clock.register_fingerprint(ann, b"tmpl", Finger.LEFT_INDEX, press_images=[ScanImage(pixels, 384, 290)] * 2)
+  f = await r.clock.register_fingerprint(ann, b"tmpl", Finger.LEFT_INDEX, presses=[PressData(b"p", ScanImage(pixels, 384, 290))] * 2)
   r.sync.wake()
 
   async def landed() -> bool:
