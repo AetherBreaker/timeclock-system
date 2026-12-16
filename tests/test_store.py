@@ -23,6 +23,7 @@ from timeclock_schema.enums import (
 from timeclock_schema.models import (
   AfisPrint,
   AfisPrintImage,
+  AfisScanTemplate,
   Employee,
   Fingerprint,
   FingerprintBypass,
@@ -795,3 +796,44 @@ def test_deleting_a_fingerprint_takes_its_versions_with_it(store: LocalStore, db
   assert query(db_path, "SELECT count(*) FROM afis_print_images") == [(0,)]
   store.remove_fingerprint(other.id)
   assert store.afis_prints() == []
+
+
+def scan_template(*, at: datetime = T, template: bytes | None = b"tpl", sid: UUID | None = None) -> AfisScanTemplate:
+  return AfisScanTemplate(
+    id=sid or uuid4(),
+    fingerprint_id=uuid4(),
+    employee_id=1,
+    at=at,
+    template=None if template is None else SecretBytes(template),
+  )
+
+
+def test_scan_templates_round_trip_oldest_first(store: LocalStore) -> None:
+  newer, older, unreadable = (
+    scan_template(at=T),
+    scan_template(at=T - timedelta(days=1)),
+    scan_template(at=T + timedelta(minutes=1), template=None),
+  )
+  store.replace_afis_scan_templates([newer, older, unreadable])
+  assert store.afis_scan_templates(T - timedelta(days=2)) == [older, newer, unreadable]
+  store.replace_afis_scan_templates([newer])  # a catch-up replaces the whole table
+  assert store.afis_scan_templates(T - timedelta(days=2)) == [newer]
+
+
+def test_a_scan_template_upserts_and_deletes(store: LocalStore) -> None:
+  row = scan_template()
+  store.upsert_afis_scan_template(row)
+  store.upsert_afis_scan_template(row)
+  changed = row.model_copy(update={"template": SecretBytes(b"other")})
+  store.upsert_afis_scan_template(changed)
+  assert store.afis_scan_templates(T - timedelta(days=1)) == [changed]
+  store.delete_afis_scan_template(row.id)
+  assert store.afis_scan_templates(T - timedelta(days=1)) == []
+
+
+def test_scan_templates_drop_and_filter_by_at(store: LocalStore) -> None:
+  old, mid, new = (scan_template(at=T - timedelta(days=d)) for d in (30, 10, 1))
+  store.replace_afis_scan_templates([old, mid, new])
+  assert store.afis_scan_templates(T - timedelta(days=5)) == [new]
+  assert store.drop_afis_scan_templates(T - timedelta(days=28)) == 1
+  assert store.afis_scan_templates(T - timedelta(days=40)) == [mid, new]

@@ -45,11 +45,12 @@ from timeclock_schema.models import (
   RuleRow,
   Settings,
 )
+from timeclock_schema.print_rules import SCAN_DAYS
 from timeclock_schema.rules import RuleContext, RuleValidationError, ValidatedRule, applicable_rules, evaluate, validate_rule
 from timeclock_schema.shifts import EmployeeState, apply_corrections, build_timeline, total_hours, week_bounds
 
 # First party imports
-from timeclock_system.afis import SCAN_DPI, AfisGalleryPrint, ScanImage
+from timeclock_system.afis import SCAN_DPI, AfisGalleryPrint, AfisScan, ScanImage
 from timeclock_system.hours import applicable_hours
 from timeclock_system.matching import GalleryPrint
 from timeclock_system.store import AFIS_GRACE
@@ -71,7 +72,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-ChangeTable = Literal["employees", "groups", "fingerprints", "punches", "punch_corrections", "rules", "business_hours", "settings"]
+ChangeTable = Literal[
+  "employees", "groups", "fingerprints", "punches", "punch_corrections", "rules", "business_hours", "settings", "afis_scan_templates"
+]
 
 type Record = Punch | Fingerprint | Employee | FingerprintBypass | FingerprintChange
 """What the record listeners hear about: everything this clock creates."""
@@ -256,6 +259,8 @@ class Clock:
     self._settings = Settings()
     self._afis_templates: dict[UUID, tuple[Template, ...]] = {}  # deserialized versions, by version id
     self._afis_unreadable: set[UUID] = set()  # version ids that failed to deserialize, not retried while still stored
+    self._scan_templates: dict[UUID, Template] = {}  # deserialized scan templates, by scan id; the scanner thread only
+    self._scan_unreadable: set[UUID] = set()  # scan ids already logged as unreadable
     self._alerted_rules: set[tuple[int, datetime]] = set()
     self._change_listeners: list[Callable[[frozenset[ChangeTable]], None]] = []
     self._record_listeners: list[Callable[[Record], None]] = []
@@ -797,6 +802,36 @@ class Clock:
           continue
       gallery.append(AfisGalleryPrint(p.print_id, p.employee_id, p.finger, self._afis_templates[v.id]))
     return gallery
+
+  def afis_scans(self, days: int) -> list[AfisScan]:
+    """Return the confirmed scans of the last `min(days, SCAN_DAYS)` days as templates, oldest first; for the scanner thread only.
+
+    Rows past `SCAN_DAYS` are dropped from the store first. A null or unreadable template is left out; an unreadable one is
+    logged once by scan id (never its bytes), as a pyo3 panic is a `BaseException` and one bad row must not stop a registration.
+    """
+    now = self._now()
+    self._store.drop_afis_scan_templates(now - timedelta(days=SCAN_DAYS))
+    rows = self._store.afis_scan_templates(now - timedelta(days=min(days, SCAN_DAYS))) if days > 0 else []
+    scans: list[AfisScan] = []
+    for row in rows:
+      if row.template is None:
+        continue
+      if row.id not in self._scan_templates:
+        if row.id in self._scan_unreadable:
+          continue
+        try:
+          self._scan_templates[row.id] = Template.from_bytes(row.template.get_secret_value())
+        except KeyboardInterrupt, SystemExit:
+          raise
+        except BaseException:  # pyo3's PanicException is a BaseException
+          logger.exception("SourceAFIS template of scan %s can't be read; it is left out of the registration screen", row.id)
+          self._scan_unreadable.add(row.id)
+          continue
+      scans.append(AfisScan(row.id, row.fingerprint_id, row.employee_id, self._scan_templates[row.id]))
+    live = {r.id for r in rows}
+    self._scan_templates = {sid: t for sid, t in self._scan_templates.items() if sid in live}
+    self._scan_unreadable &= live
+    return scans
 
   # -- weekly prune -------------------------------------------------------------------------------------------------
 

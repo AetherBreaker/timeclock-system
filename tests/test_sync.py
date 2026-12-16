@@ -59,6 +59,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 WAIT = 5.0
+SCAN_EMPLOYEE = 7
 
 
 @dataclass(frozen=True)
@@ -854,7 +855,7 @@ async def test_catch_up_mirrors_the_afis_settings(pg: Pg, rig: Callable[[], Awai
   await admin_execute(
     pg,
     "UPDATE config.settings SET fingerprint_matcher = 'sourceafis_any', afis_match_min_score = 33.5, afis_match_margin = 2.5,"
-    " afis_refine_wait_days = 3, afis_refine_scans = 4, afis_refine_screen_bar = 21.5, afis_refine_weekly = true",
+    " afis_refine_wait_days = 3, afis_refine_scans = 4, afis_refine_screen_bar = 21.5",
   )
   r = await rig()
   s = r.clock.settings()
@@ -865,5 +866,65 @@ async def test_catch_up_mirrors_the_afis_settings(pg: Pg, rig: Callable[[], Awai
     s.afis_refine_wait_days,
     s.afis_refine_scans,
     s.afis_refine_screen_bar,
-    s.afis_refine_weekly,
-  ) == ("sourceafis_any", 33.5, 2.5, 3, 4, 21.5, True)
+  ) == ("sourceafis_any", 33.5, 2.5, 3, 4, 21.5)
+
+
+async def seed_scan_template(pg: Pg, *, age_days: float = 1, template: bytes | None = b"tpl") -> UUID:
+  """A confirmed scan and its template row (the backend fills these in; the clock only reads them)."""
+  scan_id = uuid4()
+  await admin_execute(
+    pg,
+    "INSERT INTO fingerprint_scans (id, at, instance_id, result, margin) VALUES (%(id)s, now() - %(age)s * interval '1 day', '2', 'matched', 0)",
+    {"id": scan_id, "age": age_days},
+  )
+  await admin_execute(
+    pg,
+    "INSERT INTO afis_scan_templates (id, fingerprint_id, employee_id, at, template) "
+    "VALUES (%(id)s, %(f)s, %(e)s, now() - %(age)s * interval '1 day', %(t)s)",
+    {"id": scan_id, "f": uuid4(), "e": SCAN_EMPLOYEE, "age": age_days, "t": template},
+  )
+  return scan_id
+
+
+async def test_catch_up_mirrors_the_scan_templates(pg: Pg, rig: Callable[[], Awaitable[Rig]]) -> None:
+  kept = await seed_scan_template(pg, age_days=2)
+  unreadable = await seed_scan_template(pg, template=None)
+  r = await rig()
+  rows = {s.id: s for s in r.store.afis_scan_templates(datetime.now(UTC) - timedelta(days=28))}
+  assert set(rows) == {kept, unreadable}
+  assert rows[kept].employee_id == SCAN_EMPLOYEE
+  template = rows[kept].template
+  assert template is not None
+  assert template.get_secret_value() == b"tpl"
+  assert rows[unreadable].template is None
+
+
+async def test_a_notified_scan_template_is_added_and_removed(pg: Pg, rig: Callable[[], Awaitable[Rig]]) -> None:
+  # Review Focus 5: the delete is the database's prune, and reaches the clock as an ordinary notification.
+  r = await rig()
+  changed: list[frozenset[str]] = []
+  r.clock.add_change_listener(changed.append)
+  since = datetime.now(UTC) - timedelta(days=28)
+  scan_id = await seed_scan_template(pg)
+  await eventually(lambda: [s.id for s in r.store.afis_scan_templates(since)] == [scan_id], "the template to be mirrored")
+  await eventually(lambda: frozenset({"afis_scan_templates"}) in changed, "the change to be announced")
+  await admin_execute(pg, "DELETE FROM afis_scan_templates WHERE id = %(id)s", {"id": scan_id})
+  await eventually(lambda: r.store.afis_scan_templates(since) == [], "the template to be removed")
+
+
+async def test_catch_up_mirrors_the_afis_registration_settings(pg: Pg, rig: Callable[[], Awaitable[Rig]]) -> None:
+  await admin_execute(
+    pg,
+    "UPDATE config.settings SET afis_centre_tolerance = 70, afis_min_detail_points = 12, afis_max_detail_points = 90,"
+    " afis_agreement_bar = 31.5, afis_agreement_needed = 2, afis_resemblance_bar = 28.5, afis_resemblance_days = 14",
+  )
+  s = (await rig()).clock.settings()
+  assert (
+    s.afis_centre_tolerance,
+    s.afis_min_detail_points,
+    s.afis_max_detail_points,
+    s.afis_agreement_bar,
+    s.afis_agreement_needed,
+    s.afis_resemblance_bar,
+    s.afis_resemblance_days,
+  ) == (70, 12, 90, 31.5, 2, 28.5, 14)

@@ -23,6 +23,7 @@ from timeclock_schema.base import REVEAL, TimeclockModel
 from timeclock_schema.models import (
   AfisPrint,
   AfisPrintImage,
+  AfisScanTemplate,
   BusinessHours,
   Employee,
   Fingerprint,
@@ -134,6 +135,11 @@ CREATE TABLE IF NOT EXISTS fingerprint_scans (
 CREATE TABLE IF NOT EXISTS scan_afis_early (id TEXT PRIMARY KEY, at TEXT NOT NULL, json TEXT NOT NULL);
 -- The push reads settled scans oldest first; this keeps it from sorting every row's blobs.
 CREATE INDEX IF NOT EXISTS fingerprint_scans_settled_at ON fingerprint_scans (settled, at);
+-- The database's SourceAFIS templates of recent confirmed scans (null: unreadable), read by `at` for the registration screen.
+CREATE TABLE IF NOT EXISTS afis_scan_templates (
+  id TEXT PRIMARY KEY, fingerprint_id TEXT NOT NULL, employee_id INTEGER NOT NULL, at TEXT NOT NULL, template BLOB
+);
+CREATE INDEX IF NOT EXISTS afis_scan_templates_at ON afis_scan_templates (at);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
@@ -153,6 +159,16 @@ def _dump(model: TimeclockModel) -> str:
 def _iso(at: datetime) -> str:
   # Fixed-width UTC text (models are already aware UTC), so string order is time order.
   return at.astimezone(UTC).isoformat(timespec="microseconds")
+
+
+_UPSERT_SCAN_TEMPLATE: Final = (
+  "INSERT OR REPLACE INTO afis_scan_templates (id, fingerprint_id, employee_id, at, template) VALUES (?, ?, ?, ?, ?)"
+)
+
+
+def _scan_template_args(row: AfisScanTemplate) -> tuple[str, str, int, str, bytes | None]:
+  template = None if row.template is None else row.template.get_secret_value()
+  return (str(row.id), str(row.fingerprint_id), row.employee_id, _iso(row.at), template)
 
 
 class UnreadableRowError(Exception):
@@ -585,6 +601,46 @@ class LocalStore:
     with self._lock, self._conn:
       self._conn.execute("UPDATE afis_prints SET synced = 1 WHERE id = ?", (str(vid),))
       self._conn.execute("DELETE FROM afis_print_images WHERE afis_print_id = ?", (str(vid),))
+
+  # -- scan templates ----------------------------------------------------------------------------------------------
+
+  def replace_afis_scan_templates(self, rows: Sequence[AfisScanTemplate]) -> None:
+    """Replace every mirrored scan template in one transaction."""
+    with self._lock, self._conn:
+      self._conn.execute("DELETE FROM afis_scan_templates")
+      self._conn.executemany(_UPSERT_SCAN_TEMPLATE, [_scan_template_args(r) for r in rows])
+
+  def upsert_afis_scan_template(self, row: AfisScanTemplate) -> None:
+    """Insert or replace one mirrored scan template."""
+    with self._lock, self._conn:
+      self._conn.execute(_UPSERT_SCAN_TEMPLATE, _scan_template_args(row))
+
+  def delete_afis_scan_template(self, scan_id: UUID) -> None:
+    """Delete one mirrored scan template by its scan's id."""
+    with self._lock, self._conn:
+      self._conn.execute("DELETE FROM afis_scan_templates WHERE id = ?", (str(scan_id),))
+
+  def drop_afis_scan_templates(self, before: datetime) -> int:
+    """Delete the scan templates with `at` before `before`; the database prunes by its own clock and the clock drops them itself so a stale row never screens.
+
+    Returns:
+      The number of rows deleted.
+    """
+    with self._lock, self._conn:
+      return self._conn.execute("DELETE FROM afis_scan_templates WHERE at < ?", (_iso(before),)).rowcount
+
+  def afis_scan_templates(self, since: datetime) -> list[AfisScanTemplate]:
+    """Return the scan templates with `at` from `since` on, oldest first."""
+    with self._lock:
+      rows = self._conn.execute(
+        "SELECT id, fingerprint_id, employee_id, at, template FROM afis_scan_templates WHERE at >= ? ORDER BY at, id", (_iso(since),)
+      ).fetchall()
+    return [
+      AfisScanTemplate(
+        id=UUID(i), fingerprint_id=UUID(f), employee_id=e, at=datetime.fromisoformat(a), template=None if t is None else SecretBytes(t)
+      )
+      for i, f, e, a, t in rows
+    ]
 
   # -- unsynced queue and prune -------------------------------------------------------------------------------------
 
