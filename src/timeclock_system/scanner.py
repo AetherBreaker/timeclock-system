@@ -3,11 +3,11 @@
 Concurrency: `_lock` guards the fields `set_mode`/`register`/`merge`/`set_gallery`/`stop`/`busy_seconds` share with the
 thread. It is never held across a blocking reader call. A registration's events are posted under it, so none lands after
 the change that ended its session (`post` never blocks); every other `post` is made outside it. A registration's
-presses are scored on its matcher threads (`ScoringSession`), whose callbacks take `_lock` inside the session's own lock:
-so a `ScoringSession` method is never called under `_lock`. Every pause waits on `_wake`, which a mode change, a merge or
-`stop` sets, so pauses end early; the one exception, the pause after an early result, waits on `_stopped` (see
-`_ready_once`). Every reader call runs on the thread. Under `old`, SourceAFIS scores on its own daemon thread (`afis`), one
-scan at a time, so it never holds the reader: see `_decide_and_post`.
+presses are scored on its matcher threads (`ScoringSession`, or `AfisScoringSession` under the SourceAFIS rules), whose
+callbacks take `_lock` inside the session's own lock: so a session's method is never called under `_lock`. Every pause
+waits on `_wake`, which a mode change, a merge or `stop` sets, so pauses end early; the one exception, the pause after an
+early result, waits on `_stopped` (see `_ready_once`). Every reader call runs on the thread. Under `old`, SourceAFIS scores
+on its own daemon thread (`afis`), one scan at a time, so it never holds the reader: see `_decide_and_post`.
 """
 
 # Standard library imports
@@ -26,6 +26,7 @@ from timeclock_schema.print_rules import Bars, OtherRef, Press
 
 # First party imports
 from timeclock_system.afis import AfisAnswer, AfisGalleryPrint, ScanImage, decide_afis
+from timeclock_system.afis_scoring import AfisScoringSession
 from timeclock_system.matching import FAILURE_LIMIT, CancelToken, GalleryPrint, PressData, ScoringSession
 
 if TYPE_CHECKING:
@@ -33,7 +34,7 @@ if TYPE_CHECKING:
   from collections.abc import Callable, Sequence, Set as AbstractSet
 
   # First party imports
-  from timeclock_system.afis import AfisScorer
+  from timeclock_system.afis import AfisScan, AfisScorer
   from timeclock_system.matching import Matching
 
 LOGGER = logging.getLogger(__name__)
@@ -344,17 +345,21 @@ class Scanner:
     *,
     matching: Matching,
     afis: AfisScorer,
+    scans: Callable[[int], Sequence[AfisScan]] = lambda _days: (),
     timings: ScannerTimings = ScannerTimings(),  # noqa: B008  # frozen, so sharing the default is safe
     monotonic: Callable[[], float] = time.monotonic,
   ) -> None:
     """Create a scanner in CLOSED mode; `start` launches the thread.
 
-    `matching` scores a registration's presses; `afis` scores each identify's image with SourceAFIS.
+    `matching` scores a registration's presses under `old`; `afis` scores each identify's image with SourceAFIS; `scans`
+    loads the confirmed scans of the last given days (`Clock.afis_scans`), which a registration under the SourceAFIS rules
+    screens its presses against.
     """
     self._reader = reader
     self._post = post
     self._matching = matching
     self._afis = afis
+    self._scans = scans
     self._timings = timings
     self._monotonic = monotonic
     self._thread = threading.Thread(target=self._run, name="scanner", daemon=True)
@@ -381,7 +386,8 @@ class Scanner:
     self._rules = MatchRules(0, 0, FingerprintMatcher.OLD, 0.0, 0.0)
     self._bars = Bars(0, 0, 0, 0, 0, 0)
     self._resemblance_days = 0
-    self._scoring: ScoringSession | None = None  # the REGISTER session's, until a mode change, merge or failure ends it
+    # The REGISTER session's scoring, until a mode change, merge or failure ends it.
+    self._scoring: ScoringSession | AfisScoringSession | None = None
     self._outstanding = 0  # its captures not yet delivered
     self._idle: threading.Timer | None = None  # the capture's press timeout, while no results are out
     self._timed_out: CancelToken | None = None  # the capture token the press timeout cancelled
@@ -777,27 +783,46 @@ class Scanner:
 
   def _start_session(self, mode_changes: int) -> None:
     # Split out of _register_once for C901: the session's scoring, which starts its threads with its first press, and its
-    # RegisterGallery. Nothing is decoded or scored up front: a print's presses matter only once a press resembles it.
-    # Built under _lock: ScoringSession's constructor takes no lock and starts no thread.
+    # RegisterGallery. The switch's position as it begins picks the scoring, over that matcher's gallery; a flip applies
+    # from the next session (spec §4.2). Nothing is decoded or scored up front: a print's measures matter only once a
+    # press resembles it. The scans are a store read, so they load outside _lock; no constructor locks or starts a thread.
     with self._lock:
       if self._stopping or self._mode_changes != mode_changes or self._merge is not None:
         return  # a queued merge runs first
-      others = tuple(p for p in self._gallery if p.employee_id != self._registrant)
-      bars = self._bars
-      scoring = ScoringSession(
-        self._matching,
-        others,
-        bars.resemblance_bar,
-        lambda press: self._delivered(scoring, press),
-        lambda: self._scoring_failed(scoring),
+      registrant, gallery, afis, rules, bars, days = (
+        self._registrant,
+        self._gallery,
+        self._afis_gallery,
+        self._rules,
+        self._bars,
+        self._resemblance_days,
       )
+
+    def deliver(press: Press[PressData]) -> None:
+      self._delivered(scoring, press)
+
+    def fail() -> None:
+      self._scoring_failed(scoring)
+
+    scoring: ScoringSession | AfisScoringSession
+    if rules.matcher is FingerprintMatcher.OLD:
+      others = tuple(p for p in gallery if p.employee_id != registrant)
+      scoring = ScoringSession(self._matching, others, bars.resemblance_bar, deliver, fail)
+    else:
+      others = tuple(p for p in afis if p.employee_id != registrant)
+      covered = {p.print_id for p in others}
+      scans = [s for s in self._scans(days) if s.fingerprint_id in covered]
+      scoring = AfisScoringSession(others, scans, bars, deliver, fail)
+    with self._lock:
+      if self._stopping or self._mode_changes != mode_changes or self._merge is not None:
+        return
       self._scoring, self._outstanding = scoring, 0
       self._session, self._next_press = mode_changes, 0
       self._post(RegisterGallery(tuple(OtherRef(p.print_id, p.employee_id, p.finger) for p in others), bars))
 
-  def _delivered(self, scoring: ScoringSession, press: Press[PressData]) -> None:
-    # A matcher thread, under the session's lock: a press of the current session is posted; the last one out restarts
-    # the press timeout.
+  def _delivered(self, scoring: ScoringSession | AfisScoringSession, press: Press[PressData]) -> None:
+    # A matcher thread, or the scanner thread in `add` for a press SourceAFIS has no template for, under the session's
+    # lock: a press of the current session is posted; the last one out restarts the press timeout.
     with self._lock:
       if self._scoring is not scoring:
         return
@@ -806,7 +831,7 @@ class Scanner:
       if self._outstanding == 0:
         self._arm_idle()
 
-  def _scoring_failed(self, scoring: ScoringSession) -> None:
+  def _scoring_failed(self, scoring: ScoringSession | AfisScoringSession) -> None:
     # A matcher or timer thread, under the session's lock; the session closed itself. Ends the registration as a reader
     # error does, and supersedes the capture in progress so it posts nothing.
     with self._lock:
@@ -827,7 +852,7 @@ class Scanner:
       wait=False,
     )
 
-  def _end_scoring(self) -> ScoringSession | None:
+  def _end_scoring(self) -> ScoringSession | AfisScoringSession | None:
     # Under _lock: the session's scoring ends, for the caller to close outside it.
     scoring, self._scoring, self._outstanding = self._scoring, None, 0
     if self._idle is not None:

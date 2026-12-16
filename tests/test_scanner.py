@@ -7,7 +7,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid4
 
 # Third party imports
@@ -18,8 +18,9 @@ from timeclock_schema.print_rules import Bars, OtherPrint, OtherRef, Press, off_
 
 # First party imports
 from timeclock_system import scanner as scanner_module
-from timeclock_system.afis import AfisAnswer, AfisGalleryPrint, ScanImage
-from timeclock_system.matching import WINDOW, CancelToken, GalleryPrint, PressData
+from timeclock_system.afis import AfisAnswer, AfisGalleryPrint, AfisScan, ScanImage
+from timeclock_system.afis_scoring import AfisScoringSession
+from timeclock_system.matching import WINDOW, CancelToken, GalleryPrint, PressData, ScoringSession
 from timeclock_system.scanner import (
   AfisAnswered,
   Capture,
@@ -282,6 +283,8 @@ class Harness:
     timings: ScannerTimings,
     hooked: queue.Queue[BaseException | None],
     afis: FakeAfisScorer,
+    *,
+    scans: Callable[[int], Sequence[AfisScan]],
   ) -> None:
     self.reader = reader
     self.matching = matching
@@ -291,7 +294,7 @@ class Harness:
     self.posted: list[ScannerEvent] = []  # every event in posting order
     self.held: list[ScannerEvent] = []  # events `of` passed over, for `event` and later `of` calls
     self.hooked = hooked  # what reached threading.excepthook
-    self.scanner = Scanner(reader, self._post, matching=matching, timings=timings, afis=afis)
+    self.scanner = Scanner(reader, self._post, matching=matching, timings=timings, afis=afis, scans=scans)
 
   def _post(self, ev: ScannerEvent) -> None:
     self.posted.append(ev)
@@ -394,8 +397,9 @@ def make(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..., Harness]]:
     bar: int = BAR,
     matcher: FingerprintMatcher = FingerprintMatcher.OLD,
     afis: FakeAfisScorer | None = None,
+    scans: Callable[[int], Sequence[AfisScan]] = lambda _days: (),
   ) -> Harness:
-    harness = Harness(reader, matching or FakeMatching(), timings, hooked, afis or FakeAfisScorer())
+    harness = Harness(reader, matching or FakeMatching(), timings, hooked, afis or FakeAfisScorer(), scans=scans)
     harness.scanner.set_gallery(GALLERY, AFIS_GALLERY, rules(margin, min_score, matcher), bars(bar), DAYS)
     if registrant is None:
       harness.scanner.set_mode(mode)
@@ -734,6 +738,82 @@ def test_press_carries_its_image(make: Callable[..., Harness]) -> None:
   h = make(FakeReader(captures=[b"p0"]), FAST, registrant=1)
   gallery_of(h.event())
   assert h.of(Pressed).press.payload == PressData(b"p0", ScanImage(b"image-p0", 2, 3))
+
+
+A_REF, A2_REF = OtherRef(A, 1, Finger.RIGHT_THUMB), OtherRef(A2, 1, Finger.LEFT_INDEX)
+# Employee 2's others: A and A2 in the bozorth3 gallery, only A in SourceAFIS's (A2 is uncovered).
+OLD_OTHERS, AFIS_OTHERS = (A_REF, A2_REF), (A_REF,)
+
+
+def scoring_of(h: Harness) -> object:
+  return h.scanner._scoring  # pyright: ignore[reportPrivateUsage]  # which scoring a session runs is what's under test
+
+
+def test_sourceafis_registration_uses_afis_scoring(make: Callable[..., Harness]) -> None:
+  h = make(FakeReader(captures=[b"p0"]), FAST, registrant=2, matcher=FingerprintMatcher.SOURCEAFIS)
+  assert gallery_of(h.event()).others == AFIS_OTHERS
+  assert isinstance(scoring_of(h), AfisScoringSession)
+  press = h.of(Pressed).press  # the fake reader's 2x3 image makes no template: no scores, nothing for bozorth3 (D12)
+  assert (press.detail_points, press.vs_prints) == (0, {})
+  assert h.matching.calls == []
+
+
+def test_old_registration_uses_bozorth3_scoring(make: Callable[..., Harness]) -> None:
+  loads: list[int] = []
+  h = make(FakeReader(captures=[b"p0"]), FAST, registrant=2, scans=lambda days: loads.append(days) or [])
+  assert gallery_of(h.event()).others == OLD_OTHERS
+  assert isinstance(scoring_of(h), ScoringSession)
+  assert h.of(Pressed).press.vs_prints == {A: (0,), A2: (0,)}
+  assert loads == []  # bozorth3 scores no scans
+
+
+def test_scans_loaded_with_the_days_and_filtered_to_other_covered_fingers(
+  make: Callable[..., Harness], monkeypatch: pytest.MonkeyPatch
+) -> None:
+  made: list[tuple[tuple[AfisGalleryPrint, ...], tuple[AfisScan, ...]]] = []
+  real = scanner_module.AfisScoringSession
+
+  def spy(others: Sequence[AfisGalleryPrint], scans: Sequence[AfisScan], *args: Any, **kwargs: Any) -> AfisScoringSession:
+    made.append((tuple(others), tuple(scans)))
+    return real(others, scans, *args, **kwargs)
+
+  monkeypatch.setattr(scanner_module, "AfisScoringSession", spy)
+  # Registrant 1's own covered and uncovered fingers, B (another employee's, covered) and a finger no gallery holds.
+  own, own_uncovered, kept, stranger = (AfisScan(uuid4(), f, e, TEMPLATE_A) for f, e in ((A, 1), (A2, 1), (B, 2), (uuid4(), 3)))
+  loads: list[int] = []
+
+  def scans(days: int) -> list[AfisScan]:
+    loads.append(days)
+    return [own, own_uncovered, kept, stranger]
+
+  h = make(FakeReader(), FAST, scans=scans)
+  h.scanner.set_gallery(GALLERY, AFIS_GALLERY, rules(MARGIN, MIN_SCORE, FingerprintMatcher.SOURCEAFIS), bars(), 9)
+  h.scanner.register(1)
+  assert gallery_of(h.event()).others == (B_REF,)
+  assert loads == [9]
+  assert made == [(AFIS_GALLERY[1:], (kept,))]
+
+
+def test_a_matcher_flip_mid_registration_applies_next_session(make: Callable[..., Harness]) -> None:
+  # Review Focus 1: the switch's position as a registration begins decides its scoring and bars; a flip applies to the next.
+  afis_bars, built = Bars.sourceafis(Settings()), threading.Event()
+  holder: list[Harness] = []
+
+  def flip() -> None:
+    assert built.wait(WAIT)
+    holder[0].scanner.set_gallery(GALLERY, AFIS_GALLERY, rules(MARGIN, MIN_SCORE, FingerprintMatcher.SOURCEAFIS), afis_bars, DAYS)
+
+  h = make(FakeReader(captures=[Do(flip), b"p0"]), FAST, registrant=2)
+  holder.append(h)
+  built.set()
+  assert h.event() == RegisterGallery(OLD_OTHERS, bars())
+  # Captured after the flip, still scored by bozorth3; no new RegisterGallery, so the session's bars stand too.
+  assert [h.event(), h.event()] == [Captured(0), Pressed(scored(0, ONE_PRESS[0], b"p0", {}, {A: (0,), A2: (0,)}))]
+  assert isinstance(scoring_of(h), ScoringSession)
+  h.scanner.set_mode(ReaderMode.READY)
+  h.scanner.register(2)
+  assert h.event() == RegisterGallery(AFIS_OTHERS, afis_bars)
+  assert isinstance(scoring_of(h), AfisScoringSession)
 
 
 def test_register_posts_pressed_with_scores(make: Callable[..., Harness]) -> None:
