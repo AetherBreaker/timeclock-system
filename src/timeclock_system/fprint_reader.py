@@ -39,7 +39,7 @@ if TYPE_CHECKING:
   from collections.abc import Callable, Sequence
 
   # First party imports
-  from timeclock_system.registration import Minutiae
+  from timeclock_system.matching import Minutiae
 
 # The domains are compared through libfprint's quark functions, not their literal strings. Older PyGObject builds expose
 # the retry quark only on the enum; the probe prints which source this build used.

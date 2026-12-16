@@ -14,6 +14,7 @@ import uvicorn
 from aeth_ext.errors import alert, install_loop_exception_handler
 from aeth_ext.errors.shutdown import ShutdownPhase, register_for_shutdown
 from nicegui import app, ui
+from timeclock_schema.print_rules import Bars
 
 # First party imports
 from timeclock_system.afis import SourceAfisScorer
@@ -116,7 +117,7 @@ def serve(project_name: str) -> None:  # noqa: C901, PLR0915 - one linear wiring
     rules = MatchRules(
       s.fingerprint_match_margin, s.fingerprint_match_min_score, s.fingerprint_matcher, s.afis_match_min_score, s.afis_match_margin
     )
-    scanner.set_gallery(prints, afis, rules, s.registration_resemblance_bar)
+    scanner.set_gallery(prints, afis, rules, Bars.bozorth3(s), s.afis_resemblance_days)
 
   async def tick_forever() -> None:
     # An app task, not a page timer, so business hours drive the reader with no browser connected.

@@ -20,6 +20,7 @@ from aeth_ext.errors import alert
 from pydantic import SecretStr
 from timeclock_schema.enums import BypassReason, EmployeeRole, Finger, PunchKind, ScanOutcome, ScanResult
 from timeclock_schema.models import EMAIL_PATTERN
+from timeclock_schema.print_rules import PRESSES, Done, NextPress, Session, TooSimilar
 from timeclock_schema.shifts import EmployeeState
 
 # First party imports
@@ -35,7 +36,6 @@ from timeclock_system.clock import (
   normalize_phone,
 )
 from timeclock_system.hours import is_open
-from timeclock_system.registration import PRESSES, Done, NextPress, Session, TooSimilar
 from timeclock_system.scanner import (
   AfisAnswered,
   Captured,
@@ -62,11 +62,12 @@ if TYPE_CHECKING:
 
   # Third party imports
   from timeclock_schema.models import Employee
+  from timeclock_schema.print_rules import OtherPrint, Press, Verdict
 
   # First party imports
   from timeclock_system.app_status import HostUpdate
   from timeclock_system.clock import Clock, HoursSummary
-  from timeclock_system.registration import OtherPrint, Press, Verdict
+  from timeclock_system.matching import PressData
   from timeclock_system.scanner import ScannerEvent
 
 RESCAN_AFTER_SECS = 30  # R45.2
@@ -259,7 +260,7 @@ class Registering:
   change: FingerChange | None = None
   approval: Approval | None = None
   admin_id: int | None = None
-  session: Session | None = None
+  session: Session[PressData] | None = None
   kept: int = 0
   replaced: int = 0
   advice: str | None = None
@@ -321,7 +322,7 @@ class ForceSave:
   """
 
   registering: Registering
-  chosen: tuple[Press, ...]
+  chosen: tuple[Press[PressData], ...]
   resembled: frozenset[UUID]
   template: bytes | None = field(default=None, repr=False, compare=False)  # R15
 
@@ -823,12 +824,11 @@ class KioskController:
     # the indicator doesn't tell a new print from a known one, which is the screen's job.
     now = self._mono()
     match s, ev:
-      case Registering(verdict=None), RegisterGallery(others=others, resemblance_bar=bar):
-        # The bars current now hold for the whole registration, so a settings change applies from the next one; the
-        # resemblance bar is the scanner's, which chose the prints each press carries. A forced save's merge runs while
-        # the reader, back from the admin's approval, starts a session nobody presses for.
-        settings = self._clock.settings().model_copy(update={"registration_resemblance_bar": bar})
-        self._screen = replace(s, session=Session(others, settings), kept=0, replaced=0, captured=0, advice=None)
+      case Registering(verdict=None), RegisterGallery(others=others, bars=bars):
+        # The scanner's bars as the session began, which chose the prints each press carries, hold for the whole
+        # registration: a settings change applies from the next one. A forced save's merge runs while the reader, back
+        # from the admin's approval, starts a session nobody presses for.
+        self._screen = replace(s, session=Session(others, bars), kept=0, replaced=0, captured=0, advice=None)
       case Registering(session=Session(), verdict=None), Captured():  # posted after the lift: the indicator said LIFT
         self._screen = replace(s, touched_at=now, captured=s.captured + 1)
         return ReaderMessage(text.SCAN_SUCCESSFUL, "success", now)
@@ -863,14 +863,14 @@ class KioskController:
         pass  # e.g. a press after the verdict: the scanner captures until its mode changes, and a review takes no presses
     return None
 
-  async def _judged(self, s: Registering, session: Session, verdict: Verdict) -> Screen:
+  async def _judged(self, s: Registering, session: Session[PressData], verdict: Verdict) -> Screen:
     # Split out of _on_register for C901: what a press's verdict makes of the registration.
     s = replace(s, kept=len(session.kept), replaced=session.replaced, advice=None)
     match verdict:
       case NextPress(failure=failure):
         return s if failure is None else replace(s, advice=text.PRESS_ADVICE[failure])
       case Done():
-        self._reader.merge([p.probe for p in session.kept])
+        self._reader.merge([p.payload.probe for p in session.kept])
         return replace(s, verdict=verdict)
       case TooSimilar() if s.admin_id is not None:
         # The add-employee flow's admin proved who they are at the admin menu, by a finger or PIN that isn't kept: the
@@ -881,24 +881,30 @@ class KioskController:
 
   def _review(self, r: Registering, verdict: TooSimilar, approval: Approval) -> TooSimilarReview:
     """The approving admin's review of a too-similar finger; its presses merge meanwhile, so an Allow saves at once."""
-    self._reader.merge([p.probe for p in r.session.kept])  # pyright: ignore[reportOptionalMemberAccess]  # a verdict came from it
+    kept = r.session.kept  # pyright: ignore[reportOptionalMemberAccess]  # a verdict came from it
+    self._reader.merge([p.payload.probe for p in kept])
     owner = self._clock.employee(verdict.other.employee_id)
     name = str(verdict.other.employee_id) if owner is None else owner.display_name
     return TooSimilarReview(r, verdict, name, approval, self._mono())
 
   async def _saved(
-    self, r: Registering, template: bytes, approval: Approval | None, flagged: tuple[OtherPrint, ...], merged: Sequence[Press]
+    self,
+    r: Registering,
+    template: bytes,
+    approval: Approval | None,
+    flagged: tuple[OtherPrint, ...],
+    merged: Sequence[Press[PressData]],
   ) -> Screen:
     """Save the registration's print, then alert each careless print it found (case B).
 
-    `merged`: the presses `template` was merged from; their images build the SourceAFIS print.
+    `merged`: the presses `template` was merged from; their captures build the SourceAFIS print.
 
     Only an approved change or the add-employee flow shows the advice too. A first registration ends on the employee's
     punch menu, where it would name a coworker to them, even after an admin stepped in for a review.
     """
     replaces = None if r.change is None else r.change.fingerprint_id
     await self._clock.register_fingerprint(
-      r.employee_id, template, r.finger, approval=approval, replaces=replaces, press_images=[p.image for p in merged]
+      r.employee_id, template, r.finger, approval=approval, replaces=replaces, presses=[p.payload for p in merged]
     )
     lines: list[str] = []
     for p in flagged:
@@ -1207,7 +1213,7 @@ class KioskController:
         and not s.results_out
       ):
         force = ForceSave(s, s.session.best(), s.session.resembled)
-        self._reader.merge([p.probe for p in force.chosen])
+        self._reader.merge([p.payload.probe for p in force.chosen])
         self._screen = ApprovalPrompt(force, touched_at=self._mono())
 
   async def gear(self) -> None:

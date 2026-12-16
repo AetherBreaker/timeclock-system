@@ -15,6 +15,7 @@ import uvicorn
 from pydantic import SecretBytes, SecretStr
 from timeclock_schema.enums import AfisPrintSource, EmployeeRole, Finger, FingerprintMatcher, ScanResult
 from timeclock_schema.models import AfisPrint, Employee, Fingerprint, Settings
+from timeclock_schema.print_rules import Bars
 
 # First party imports
 from timeclock_system.clock import Clock
@@ -30,6 +31,7 @@ NY = ZoneInfo("America/New_York")
 NEW_MARGIN = 7
 NEW_MIN_SCORE = 50
 NEW_BAR = 33
+NEW_DAYS = 14
 NEW_AFIS_MIN = 35.5
 NEW_AFIS_MARGIN = 4.0
 
@@ -45,17 +47,17 @@ class FailingClock(Clock):
 
 
 class FakeScanner:
-  """Records the galleries, match rules and resemblance bar the app hands over; every other call does nothing."""
+  """Records the galleries, match rules, registration bars and days the app hands over; every other call does nothing."""
 
   def __init__(self, *_args: object, **_kwargs: object) -> None:
-    self.galleries: list[tuple[object, object, MatchRules, int]] = []
+    self.galleries: list[tuple[object, object, MatchRules, Bars, int]] = []
 
-  def set_gallery(self, prints: object, afis: object, rules: MatchRules, resemblance_bar: int) -> None:
-    self.galleries.append((prints, afis, rules, resemblance_bar))
+  def set_gallery(self, prints: object, afis: object, rules: MatchRules, bars: Bars, resemblance_days: int) -> None:
+    self.galleries.append((prints, afis, rules, bars, resemblance_days))
 
-  def rules_and_bar(self) -> tuple[int, int, FingerprintMatcher, float, float, int]:
-    _, _, r, bar = self.galleries[-1]
-    return r.margin, r.min_score, r.matcher, r.afis_min_score, r.afis_margin, bar
+  def rules_and_bar(self) -> tuple[int, int, FingerprintMatcher, float, float, float]:
+    _, _, r, bars, _ = self.galleries[-1]
+    return r.margin, r.min_score, r.matcher, r.afis_min_score, r.afis_margin, bars.resemblance_bar
 
   def __getattr__(self, _name: str) -> Callable[..., None]:
     return lambda *_a, **_k: None
@@ -184,19 +186,21 @@ async def test_a_settings_change_reaches_the_scanner_margin_minimum_and_bar(wire
     d.registration_resemblance_bar,
   )
   assert scanner.galleries[-1][1] == []  # no SourceAFIS prints yet
-  clock._store.set_settings(
-    Settings(
-      fingerprint_match_margin=NEW_MARGIN,
-      fingerprint_match_min_score=NEW_MIN_SCORE,
-      registration_resemblance_bar=NEW_BAR,
-      fingerprint_matcher=FingerprintMatcher.SOURCEAFIS,
-      afis_match_min_score=NEW_AFIS_MIN,
-      afis_match_margin=NEW_AFIS_MARGIN,
-    )
+  assert scanner.galleries[-1][3:] == (Bars.bozorth3(d), d.afis_resemblance_days)
+  new = Settings(
+    fingerprint_match_margin=NEW_MARGIN,
+    fingerprint_match_min_score=NEW_MIN_SCORE,
+    registration_resemblance_bar=NEW_BAR,
+    fingerprint_matcher=FingerprintMatcher.SOURCEAFIS,
+    afis_match_min_score=NEW_AFIS_MIN,
+    afis_match_margin=NEW_AFIS_MARGIN,
+    afis_resemblance_days=NEW_DAYS,
   )
+  clock._store.set_settings(new)
   clock.notify_changed({"settings"})
   await invoke_like_nicegui(lambda: None)  # the gallery refresh is a task
   assert scanner.rules_and_bar() == (NEW_MARGIN, NEW_MIN_SCORE, FingerprintMatcher.SOURCEAFIS, NEW_AFIS_MIN, NEW_AFIS_MARGIN, NEW_BAR)
+  assert scanner.galleries[-1][3:] == (Bars.bozorth3(new), NEW_DAYS)
 
 
 async def test_a_slow_gallery_read_never_puts_older_settings_back(
@@ -293,6 +297,6 @@ async def test_an_unreadable_sourceafis_version_does_not_stop_startup(wired_scan
   asyncio.get_running_loop().set_exception_handler(lambda _loop, context: wired_scanner["contexts"].append(context))
   await invoke_like_nicegui(startup)
   assert wired_scanner["contexts"] == []
-  prints, afis, _, _ = scanner.galleries[-1]
+  prints, afis, *_ = scanner.galleries[-1]
   assert [p.print_id for p in prints] == [f.id]
   assert afis == []  # the old matcher covers the finger

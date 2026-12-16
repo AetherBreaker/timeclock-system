@@ -13,12 +13,13 @@ from uuid import UUID, uuid4
 # Third party imports
 import pytest
 from timeclock_schema.enums import Finger, FingerprintMatcher, MatcherName, ScanResult
+from timeclock_schema.models import Settings
+from timeclock_schema.print_rules import Bars, OtherPrint, OtherRef, Press, off_centre
 
 # First party imports
 from timeclock_system import scanner as scanner_module
 from timeclock_system.afis import AfisAnswer, AfisGalleryPrint, ScanImage
-from timeclock_system.matching import CancelToken, GalleryPrint
-from timeclock_system.registration import OtherPrint, OtherRef, Press
+from timeclock_system.matching import WINDOW, CancelToken, GalleryPrint, PressData
 from timeclock_system.scanner import (
   AfisAnswered,
   Capture,
@@ -54,7 +55,7 @@ if TYPE_CHECKING:
   from timeclock_afis import Template
 
   # First party imports
-  from timeclock_system.registration import Minutiae
+  from timeclock_system.matching import Minutiae
 
 WAIT = 2.0
 TICK = 0.02  # a wait on Windows can return up to a timer tick (~16 ms) early by time.monotonic()
@@ -336,12 +337,18 @@ AFIS_GALLERY = (  # A2 is uncovered
 MARGIN = 15
 MIN_SCORE = 45
 BAR = 40  # the resemblance bar
+DAYS = Settings().afis_resemblance_days
 PROBE = b"probe-bytes"
 IMAGE = ScanImage(b"pixels", 2, 3)
 
 
 def rules(margin: int, min_score: int, matcher: FingerprintMatcher = FingerprintMatcher.OLD) -> MatchRules:
   return MatchRules(margin, min_score, matcher, 40.0, 0.0)
+
+
+def bars(resemblance_bar: int = BAR) -> Bars:
+  """The bozorth3 bars, with this resemblance bar."""
+  return Bars.bozorth3(Settings(registration_resemblance_bar=resemblance_bar))
 
 
 def cap(match: UUID | None, *scores: tuple[UUID, int]) -> Capture:
@@ -389,7 +396,7 @@ def make(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..., Harness]]:
     afis: FakeAfisScorer | None = None,
   ) -> Harness:
     harness = Harness(reader, matching or FakeMatching(), timings, hooked, afis or FakeAfisScorer())
-    harness.scanner.set_gallery(GALLERY, AFIS_GALLERY, rules(margin, min_score, matcher), bar)
+    harness.scanner.set_gallery(GALLERY, AFIS_GALLERY, rules(margin, min_score, matcher), bars(bar), DAYS)
     if registrant is None:
       harness.scanner.set_mode(mode)
     else:
@@ -427,7 +434,7 @@ def test_a_cancel_after_the_lift_rearms_at_once(make: Callable[..., Harness]) ->
   h.reader.next_call("identify")
   matched(h.of(Matched), A)
   cancelled = time.monotonic()
-  h.scanner.set_gallery(GALLERY[1:], AFIS_GALLERY, rules(MARGIN, MIN_SCORE), BAR)
+  h.scanner.set_gallery(GALLERY[1:], AFIS_GALLERY, rules(MARGIN, MIN_SCORE), bars(), DAYS)
   started, _ = h.reader.next_call("identify", timeout=1.0)
   assert started - cancelled < 0.5  # noqa: PLR2004
 
@@ -562,7 +569,7 @@ def test_set_gallery_restarts_identify_with_the_new_gallery(make: Callable[..., 
   h = make(FakeReader())
   _, gallery = h.reader.next_call("identify")
   assert gallery == tuple(GALLERY)
-  h.scanner.set_gallery(GALLERY[1:], AFIS_GALLERY, rules(MARGIN, MIN_SCORE), BAR)
+  h.scanner.set_gallery(GALLERY[1:], AFIS_GALLERY, rules(MARGIN, MIN_SCORE), bars(), DAYS)
   _, gallery = h.reader.next_call("identify")
   assert gallery == tuple(GALLERY[1:])
   h.no_event(0.0)
@@ -573,7 +580,11 @@ def test_set_gallery_with_an_equal_gallery_does_not_restart(make: Callable[..., 
   h = make(FakeReader())
   h.reader.next_call("identify")
   h.scanner.set_gallery(
-    [GalleryPrint(p.print_id, p.employee_id, p.template, p.finger) for p in GALLERY], AFIS_GALLERY, rules(MARGIN, MIN_SCORE), BAR
+    [GalleryPrint(p.print_id, p.employee_id, p.template, p.finger) for p in GALLERY],
+    AFIS_GALLERY,
+    rules(MARGIN, MIN_SCORE),
+    bars(),
+    DAYS,
   )
   with pytest.raises(queue.Empty):
     h.reader.next_call("identify_end", timeout=0.3)
@@ -584,7 +595,7 @@ def test_set_gallery_with_a_reordered_gallery_applies_from_the_next_identify(mak
   # where the cancel is dropped and the call waits for the next press (main-warehouse, 2026-11-05).
   h = make(FakeReader(), ScannerTimings(rearm_every=0.5))
   h.reader.next_call("identify")
-  h.scanner.set_gallery(GALLERY[::-1], AFIS_GALLERY, rules(MARGIN, MIN_SCORE), BAR)
+  h.scanner.set_gallery(GALLERY[::-1], AFIS_GALLERY, rules(MARGIN, MIN_SCORE), bars(), DAYS)
   with pytest.raises(queue.Empty):
     h.reader.next_call("identify_end", timeout=0.3)
   _, gallery = h.reader.next_call("identify")  # after the re-arm
@@ -625,7 +636,8 @@ def test_a_cancel_after_an_early_result_is_no_failure_and_still_pauses(make: Cal
   h.reader.next_call("identify")
   matched(h.of(Matched), A)
   cancelled = time.monotonic()
-  h.scanner.set_gallery(GALLERY[1:], AFIS_GALLERY, rules(MARGIN, MIN_SCORE), BAR)  # cancels the call still waiting for the lift
+  # Cancels the call still waiting for the lift.
+  h.scanner.set_gallery(GALLERY[1:], AFIS_GALLERY, rules(MARGIN, MIN_SCORE), bars(), DAYS)
   started, _ = h.reader.next_call("identify")
   assert started - cancelled >= 0.3 - TICK
   # The finger down, then cleared: the cancelled call never reported its lift.
@@ -639,7 +651,7 @@ def test_a_mode_change_after_an_early_result_posts_nothing_more(make: Callable[.
   h.scanner.register(1)
   gallery_of(h.event())
   assert h.event() == Captured(0)
-  assert h.of(Pressed).press.probe == b"p0"
+  assert h.of(Pressed).press.payload.probe == b"p0"
 
 
 def test_a_mode_change_after_an_early_result_waits_out_the_pause(make: Callable[..., Harness]) -> None:
@@ -666,8 +678,23 @@ FAST = ScannerTimings(finger_off_pause=0.01, retry_pause=0.01)
 TB: tuple[Minutiae, ...] = (((1, 1, 1),), ((2, 2, 2),))  # B's print, two presses
 B_OWN = {(b"tb", 0, b"tb"): (99, 30), (b"tb", 1, b"tb"): (45, 99)}  # B's presses against each other
 B_REF = OtherRef(B, 2, Finger.RIGHT_THUMB)
-B_OTHER = OtherPrint(B, 2, Finger.RIGHT_THUMB, TB, ((-1, 45), (45, -1)))  # agreement: the higher direction, -1 on itself
+# Each press measured as a registration's is; agreement: the higher direction, -1 on itself.
+B_OTHER = OtherPrint(B, 2, Finger.RIGHT_THUMB, tuple((len(m), off_centre(m, *WINDOW)) for m in TB), ((-1, 45), (45, -1)))
 M0, M1, M2 = ((10, 10, 0),), ((20, 20, 0),), ((30, 30, 0),)
+
+
+def scored(
+  press_id: int,
+  minutiae: Minutiae,
+  probe: bytes,
+  vs_session: dict[int, int],
+  vs_prints: dict[UUID, tuple[int, ...]],
+  *,
+  resembled: dict[UUID, OtherPrint] | None = None,
+) -> Press[PressData]:
+  """A press as the bozorth3 scoring delivers it: measured from `minutiae`, no scan scores, the fake reader's image for `probe`."""
+  data = PressData(probe, ScanImage(b"image-" + probe, 2, 3))
+  return Press(press_id, len(minutiae), off_centre(minutiae, *WINDOW), vs_session, vs_prints, {}, resembled or {}, data)
 
 
 def gallery_of(event: ScannerEvent) -> RegisterGallery:
@@ -689,24 +716,24 @@ def no_matcher_threads() -> bool:
 def test_register_posts_refs_without_scoring(make: Callable[..., Harness]) -> None:
   # Employee 1's own prints (A, A2) are nobody else's; nothing is decoded or scored before a press is made.
   h = make(FakeReader(), FAST, registrant=1)
-  assert h.event() == RegisterGallery((B_REF,), BAR)
+  assert h.event() == RegisterGallery((B_REF,), bars())
   h.reader.next_call("capture")
   assert h.matching.calls == []
   assert no_matcher_threads()
 
 
-def test_set_gallery_carries_the_bar(make: Callable[..., Harness]) -> None:
+def test_set_gallery_carries_the_bars(make: Callable[..., Harness]) -> None:
   # A press scoring 50 against B resembles it at the default bar of 40, not at 55.
   matching = FakeMatching(decoded={b"tb": TB}, scores={**B_OWN, (b"p0", 0, b"tb"): (50, 0)})
   h = make(FakeReader(captures=[b"p0"]), FAST, registrant=1, matching=matching, bar=55)
-  assert h.event() == RegisterGallery((B_REF,), 55)
+  assert h.event() == RegisterGallery((B_REF,), bars(55))
   assert h.of(Pressed).press.resembled == {}
 
 
 def test_press_carries_its_image(make: Callable[..., Harness]) -> None:
   h = make(FakeReader(captures=[b"p0"]), FAST, registrant=1)
   gallery_of(h.event())
-  assert h.of(Pressed).press.image == ScanImage(b"image-p0", 2, 3)
+  assert h.of(Pressed).press.payload == PressData(b"p0", ScanImage(b"image-p0", 2, 3))
 
 
 def test_register_posts_pressed_with_scores(make: Callable[..., Harness]) -> None:
@@ -723,9 +750,9 @@ def test_register_posts_pressed_with_scores(make: Callable[..., Harness]) -> Non
   matching = FakeMatching(decoded={b"tb": TB, b"p0": (M0,), b"p1": (M1,), b"p2": (M2,)}, scores=scores)
   h = make(FakeReader(captures=[b"p0", b"p1", b"p2"]), FAST, registrant=1, matching=matching)
   gallery_of(h.event())
-  assert h.of(Pressed) == Pressed(Press(0, M0, b"p0", {}, {B: (12, 34)}, image=ScanImage(b"image-p0", 2, 3)))
-  assert h.of(Pressed) == Pressed(Press(1, M1, b"p1", {0: 45}, {B: (5, 6)}, image=ScanImage(b"image-p1", 2, 3)))
-  assert h.of(Pressed) == Pressed(Press(2, M2, b"p2", {0: 50, 1: 0}, {B: (41, 0)}, {B: B_OTHER}, ScanImage(b"image-p2", 2, 3)))
+  assert h.of(Pressed) == Pressed(scored(0, M0, b"p0", {}, {B: (12, 34)}))
+  assert h.of(Pressed) == Pressed(scored(1, M1, b"p1", {0: 45}, {B: (5, 6)}))
+  assert h.of(Pressed) == Pressed(scored(2, M2, b"p2", {0: 50, 1: 0}, {B: (41, 0)}, resembled={B: B_OTHER}))
 
 
 def test_register_rearms_before_scores_return(make: Callable[..., Harness]) -> None:
@@ -900,7 +927,7 @@ def test_set_mode_ends_register(make: Callable[..., Harness]) -> None:
   h.scanner.register(1)
   gallery_of(h.event())
   assert h.event() == Captured(0)
-  assert h.of(Pressed) == Pressed(Press(0, ONE_PRESS[0], b"p1", {}, {B: (0,)}, image=ScanImage(b"image-p1", 2, 3)))
+  assert h.of(Pressed) == Pressed(scored(0, ONE_PRESS[0], b"p1", {}, {B: (0,)}))
 
 
 def test_set_mode_rejects_register(make: Callable[..., Harness]) -> None:
@@ -1026,7 +1053,11 @@ def test_new_minimum_applies_without_restarting(make: Callable[..., Harness]) ->
   holder: list[Harness] = []
   h = make(
     FakeReader(
-      [Do(lambda: holder[0].scanner.set_gallery(GALLERY, AFIS_GALLERY, rules(MARGIN, 0), BAR)), Early(cap(A, (A, 44), (B, 10))), BLOCK]
+      [
+        Do(lambda: holder[0].scanner.set_gallery(GALLERY, AFIS_GALLERY, rules(MARGIN, 0), bars(), DAYS)),
+        Early(cap(A, (A, 44), (B, 10))),
+        BLOCK,
+      ]
     )
   )
   holder.append(h)
@@ -1075,7 +1106,9 @@ def test_retry_posts_a_retry_report(make: Callable[..., Harness]) -> None:
 def test_new_margin_applies_without_restarting(make: Callable[..., Harness]) -> None:
   holder: list[Harness] = []
   h = make(
-    FakeReader([Do(lambda: holder[0].scanner.set_gallery(GALLERY, AFIS_GALLERY, rules(0, MIN_SCORE), BAR)), cap(A, (A, 50), (B, 49))])
+    FakeReader(
+      [Do(lambda: holder[0].scanner.set_gallery(GALLERY, AFIS_GALLERY, rules(0, MIN_SCORE), bars(), DAYS)), cap(A, (A, 50), (B, 49))]
+    )
   )
   holder.append(h)
   # The call running when the margin changed decides with the new one.
@@ -1194,7 +1227,7 @@ def test_an_image_sourceafis_cant_read_has_no_result(make: Callable[..., Harness
 def test_changed_afis_gallery_restarts_identify(make: Callable[..., Harness]) -> None:
   h = make(FakeReader())
   h.reader.next_call("identify")
-  h.scanner.set_gallery(GALLERY, AFIS_GALLERY[:1], rules(MARGIN, MIN_SCORE), BAR)
+  h.scanner.set_gallery(GALLERY, AFIS_GALLERY[:1], rules(MARGIN, MIN_SCORE), bars(), DAYS)
   h.reader.next_call("identify_end", timeout=1.0)
   h.reader.next_call("identify", timeout=1.0)
 
@@ -1204,7 +1237,7 @@ def test_same_afis_gallery_does_not(make: Callable[..., Harness]) -> None:
   h = make(FakeReader())
   h.reader.next_call("identify")
   same = [AfisGalleryPrint(p.print_id, p.employee_id, p.finger, tuple(p.templates)) for p in AFIS_GALLERY]
-  h.scanner.set_gallery(GALLERY, same, rules(MARGIN, MIN_SCORE), BAR)
+  h.scanner.set_gallery(GALLERY, same, rules(MARGIN, MIN_SCORE), bars(), DAYS)
   with pytest.raises(queue.Empty):
     h.reader.next_call("identify_end", timeout=0.3)
 
@@ -1214,7 +1247,7 @@ def test_a_version_swap_restarts_identify(make: Callable[..., Harness]) -> None:
   h = make(FakeReader())
   h.reader.next_call("identify")
   swapped = [AfisGalleryPrint(p.print_id, p.employee_id, p.finger, (cast("Template", object()),)) for p in AFIS_GALLERY]
-  h.scanner.set_gallery(GALLERY, swapped, rules(MARGIN, MIN_SCORE), BAR)
+  h.scanner.set_gallery(GALLERY, swapped, rules(MARGIN, MIN_SCORE), bars(), DAYS)
   h.reader.next_call("identify_end", timeout=1.0)
   h.reader.next_call("identify", timeout=1.0)
 
@@ -1264,7 +1297,9 @@ def test_afis_failure_under_sourceafis_counts_as_not_accepting(
 def test_matcher_flip_applies_to_the_next_scan(make: Callable[..., Harness]) -> None:
   # The owner flips back to `old` the moment there's trouble (spec §4.3): the scan in progress must not wait out the re-arm.
   holder: list[Harness] = []
-  flip = Do(lambda: holder[0].scanner.set_gallery(GALLERY, AFIS_GALLERY, rules(MARGIN, MIN_SCORE, FingerprintMatcher.OLD), BAR))
+  flip = Do(
+    lambda: holder[0].scanner.set_gallery(GALLERY, AFIS_GALLERY, rules(MARGIN, MIN_SCORE, FingerprintMatcher.OLD), bars(), DAYS)
+  )
   # Under `sourceafis` this scan is refused (A is covered, SourceAFIS too weak); under `old` it matches A.
   h = make(FakeReader([flip, Early(HIT_A), BLOCK]), matcher=FingerprintMatcher.SOURCEAFIS, afis=FakeAfisScorer({A: 30.0}))
   holder.append(h)
@@ -1312,7 +1347,9 @@ def test_old_skips_afis_while_the_worker_is_busy(make: Callable[..., Harness]) -
 
 def test_flip_to_old_escapes_a_hung_afis(make: Callable[..., Harness]) -> None:
   holder: list[Harness] = []
-  flip = Do(lambda: holder[0].scanner.set_gallery(GALLERY, AFIS_GALLERY, rules(MARGIN, MIN_SCORE, FingerprintMatcher.OLD), BAR))
+  flip = Do(
+    lambda: holder[0].scanner.set_gallery(GALLERY, AFIS_GALLERY, rules(MARGIN, MIN_SCORE, FingerprintMatcher.OLD), bars(), DAYS)
+  )
   scorer = FakeAfisScorer()
   scorer.gate.clear()  # never returns while the test runs
   h = make(FakeReader([flip, HIT_A, HIT_B, HIT_A]), matcher=FingerprintMatcher.SOURCEAFIS, afis=scorer)

@@ -13,12 +13,13 @@ import pytest
 from pydantic import SecretBytes, SecretStr
 from timeclock_schema.enums import BypassReason, EmployeeRole, Finger, FingerprintChangeAction, PunchKind, ScanOutcome, ScanResult
 from timeclock_schema.models import BusinessHours, Employee, Fingerprint, Group, Punch, Settings
+from timeclock_schema.print_rules import PRESSES, Bars, Done, Failure, OtherPrint, OtherRef, Press, TooSimilar, off_centre
 from timeclock_schema.shifts import EmployeeState
 
 # First party imports
 from timeclock_system.afis import AfisAnswer, ScanImage
 from timeclock_system.clock import Approval, Clock, HoursSummary, NewEmployee, OverrideGrant
-from timeclock_system.registration import PRESSES, WINDOW, Done, Failure, OtherPrint, OtherRef, Press, TooSimilar
+from timeclock_system.matching import WINDOW, PressData
 from timeclock_system.scanner import (
   AfisAnswered,
   Captured,
@@ -82,7 +83,7 @@ if TYPE_CHECKING:
   from pathlib import Path
 
   # First party imports
-  from timeclock_system.registration import Minutiae
+  from timeclock_system.matching import Minutiae
   from timeclock_system.ui.controller import DetailsField
 
 NY = ZoneInfo("America/New_York")
@@ -204,11 +205,11 @@ LANDED = FingerStatus(present=True, waiting=True)
 DOWN = FingerStatus(present=True, waiting=False)  # the image taken
 LIFTED = FingerStatus(present=False, waiting=False)
 
-# Registration presses, judged by the default bars.
-BARS = Settings()
+# Registration presses, judged by the default bozorth3 bars.
+BARS = Bars.bozorth3(Settings())
 GOOD = 100  # an agreement score far above the bar
-LOW = BARS.registration_agreement_bar - 1
-SIMILAR = BARS.registration_resemblance_bar
+LOW = BARS.agreement_bar - 1
+SIMILAR = BARS.resemblance_bar
 
 
 def points(n: int = 40, cx: int = WINDOW[0] // 2) -> Minutiae:
@@ -216,15 +217,20 @@ def points(n: int = 40, cx: int = WINDOW[0] // 2) -> Minutiae:
   return tuple((cx + d, WINDOW[1] // 2, 0) for k in range(n // 2) for d in (-k - 1, k + 1))
 
 
-def press(press_id: int, *, n: int = 40, cx: int = WINDOW[0] // 2, agrees: bool = True, like_mia: bool = False) -> Press:
+CLEAN = (len(points()), off_centre(points(), *WINDOW))  # a clean press's measures
+
+
+def press(press_id: int, *, n: int = 40, cx: int = WINDOW[0] // 2, agrees: bool = True, like_mia: bool = False) -> Press[PressData]:
   """A press agreeing with every earlier one unless not `agrees`; `like_mia` resembles two presses of Mia's print."""
   return Press(
     press_id,
-    points(n, cx),
-    f"probe-{press_id}".encode(),
+    n,
+    off_centre(points(n, cx), *WINDOW),
     dict.fromkeys(range(press_id), GOOD if agrees else LOW),
     {MIA_PRINT: (0, 0, SIMILAR, 0, SIMILAR)} if like_mia else {},
-    image=ScanImage(f"image-{press_id}".encode(), 2, 3),
+    {},
+    {},
+    PressData(f"probe-{press_id}".encode(), ScanImage(f"image-{press_id}".encode(), 2, 3)),
   )
 
 
@@ -232,18 +238,18 @@ def mias_print(*, careless: bool = False) -> OtherPrint:
   """Mia's left index as a registration sees it; a careless one has 3 of 5 presses agreeing with no other (case B)."""
   failing = {0, 1, 2} if careless else set()
   agreement = tuple(tuple(-1 if i == j else LOW if {i, j} & failing else GOOD for j in range(PRESSES)) for i in range(PRESSES))
-  return OtherPrint(MIA_PRINT, MIA, Finger.LEFT_INDEX, (points(),) * PRESSES, agreement)
+  return OtherPrint(MIA_PRINT, MIA, Finger.LEFT_INDEX, (CLEAN,) * PRESSES, agreement)
 
 
 def gallery(*others: OtherPrint) -> RegisterGallery:
-  """A register session's gallery as the scanner posts it: the other prints by identity, and the default bar."""
-  return RegisterGallery(tuple(OtherRef(o.print_id, o.employee_id, o.finger) for o in others), SIMILAR)
+  """A register session's gallery as the scanner posts it: the other prints by identity, and the default bars."""
+  return RegisterGallery(tuple(OtherRef(o.print_id, o.employee_id, o.finger) for o in others), BARS)
 
 
-async def pressed(kiosk: Kiosk, p: Press, *others: OtherPrint) -> None:
+async def pressed(kiosk: Kiosk, p: Press[PressData], *others: OtherPrint) -> None:
   """A press as the scanner posts it: captured, then scored, carrying the `others` it scores the bar against."""
   await kiosk.ctl.on_scanner_event(Captured(p.press_id))
-  resembled = {o.print_id: o for o in others if max(p.vs_gallery.get(o.print_id, ()), default=-1) >= SIMILAR}
+  resembled = {o.print_id: o for o in others if max(p.vs_prints.get(o.print_id, ()), default=-1) >= SIMILAR}
   await kiosk.ctl.on_scanner_event(Pressed(replace(p, resembled=resembled)))
 
 
@@ -507,14 +513,14 @@ async def test_presses_advance_kept(kiosk: Kiosk) -> None:
 @pytest.mark.parametrize(
   ("last", "advice"),
   [
-    (press(4, n=BARS.registration_min_detail_points - 2), "Press your finger flat on the reader"),
-    (press(4, n=BARS.registration_max_detail_points + 2), "Clean and dry your finger, then press again"),
+    (press(4, n=BARS.min_detail_points - 2), "Press your finger flat on the reader"),
+    (press(4, n=BARS.max_detail_points + 2), "Clean and dry your finger, then press again"),
     (press(4, cx=5), "Keep your finger centred on the reader"),
     (press(4, agrees=False), "Press the same finger the same way each time"),
   ],
   ids=[f.name for f in Failure],
 )
-async def test_failure_shows_advice(kiosk: Kiosk, last: Press, advice: str) -> None:
+async def test_failure_shows_advice(kiosk: Kiosk, last: Press[PressData], advice: str) -> None:
   await bob_registers(kiosk)
   await kiosk.ctl.on_scanner_event(gallery())
   for i in range(PRESSES - 1):
@@ -548,12 +554,12 @@ async def test_done_merges_then_saves(kiosk: Kiosk, alerts: list[tuple[str, str]
   assert alerts == []
 
 
-async def test_save_passes_the_merged_presses_images(kiosk: Kiosk, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_save_passes_the_merged_presses(kiosk: Kiosk, monkeypatch: pytest.MonkeyPatch) -> None:
   saved: list[object] = []
   real = kiosk.clock.register_fingerprint
 
   async def spy(*args: object, **kwargs: object) -> Fingerprint:
-    saved.append(kwargs["press_images"])
+    saved.append(kwargs["presses"])
     return await real(*args, **kwargs)  # pyright: ignore[reportArgumentType]  # forwarded as called
 
   monkeypatch.setattr(kiosk.clock, "register_fingerprint", spy)
@@ -564,15 +570,15 @@ async def test_save_passes_the_merged_presses_images(kiosk: Kiosk, monkeypatch: 
   await pressed(kiosk, press(PRESSES - 1, agrees=False))  # replaced: its image isn't in the print
   await pressed(kiosk, press(PRESSES))
   await kiosk.ctl.on_scanner_event(Merged(b"new-template"))
-  assert saved == [[ScanImage(f"image-{i}".encode(), 2, 3) for i in (0, 1, 2, 3, PRESSES)]]
+  assert saved == [[press(i).payload for i in (0, 1, 2, 3, PRESSES)]]
 
 
-async def test_a_forced_save_passes_the_chosen_presses_images(kiosk: Kiosk, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_forced_save_passes_the_chosen_presses(kiosk: Kiosk, monkeypatch: pytest.MonkeyPatch) -> None:
   saved: list[object] = []
   real = kiosk.clock.register_fingerprint
 
   async def spy(*args: object, **kwargs: object) -> Fingerprint:
-    saved.append(kwargs["press_images"])
+    saved.append(kwargs["presses"])
     return await real(*args, **kwargs)  # pyright: ignore[reportArgumentType]  # forwarded as called
 
   monkeypatch.setattr(kiosk.clock, "register_fingerprint", spy)
@@ -583,16 +589,13 @@ async def test_a_forced_save_passes_the_chosen_presses_images(kiosk: Kiosk, monk
   await kiosk.ctl.force_save()
   await kiosk.ctl.on_scanner_event(Merged(b"bob"))
   await kiosk.ctl.on_scanner_event(matched(ADA))
-  assert saved == [[ScanImage(f"image-{i}".encode(), 2, 3) for i in range(PRESSES)]]
+  assert saved == [[press(i).payload for i in range(PRESSES)]]
 
 
-async def test_a_session_takes_the_bars_current_at_its_start(kiosk: Kiosk) -> None:
+async def test_a_session_judges_by_the_bars_its_gallery_carries(kiosk: Kiosk) -> None:
+  # The scanner's bars as the session began hold for the whole registration; the clock's settings (min 20) play no part.
   await bob_registers(kiosk)
-  kiosk.store.set_settings(Settings(registration_min_detail_points=41))
-  kiosk.clock.notify_changed({"settings"})
-  await kiosk.ctl.on_scanner_event(gallery())
-  kiosk.store.set_settings(Settings())
-  kiosk.clock.notify_changed({"settings"})
+  await kiosk.ctl.on_scanner_event(RegisterGallery((), Bars.bozorth3(Settings(registration_min_detail_points=41))))
   for i in range(PRESSES):
     await pressed(kiosk, press(i))
   screen = kiosk.ctl.screen
@@ -712,7 +715,9 @@ async def test_the_session_uses_the_gallerys_bar(kiosk: Kiosk) -> None:
   # newer setting mustn't judge by another. At a bar one above the default, presses like Mia's don't resemble her print.
   await bob_registers(kiosk)
   mia = mias_print()
-  await kiosk.ctl.on_scanner_event(RegisterGallery((OtherRef(MIA_PRINT, MIA, Finger.LEFT_INDEX),), SIMILAR + 1))
+  await kiosk.ctl.on_scanner_event(
+    RegisterGallery((OtherRef(MIA_PRINT, MIA, Finger.LEFT_INDEX),), replace(BARS, resemblance_bar=SIMILAR + 1))
+  )
   for i in range(PRESSES):
     await pressed(kiosk, press(i, like_mia=i < 2), mia)  # noqa: PLR2004
   screen = kiosk.ctl.screen
@@ -776,13 +781,13 @@ async def test_too_similar_alone_admin_steps_in(kiosk: Kiosk, alerts: list[tuple
 
 async def test_an_admin_who_steps_in_leaves_no_reregister_advice(kiosk: Kiosk, alerts: list[tuple[str, str]]) -> None:
   # The employee keeps the punch menu after the admin leaves: naming a coworker's print there is the alert's job only.
-  careless = OtherPrint(uuid4(), EVE, Finger.RIGHT_THUMB, (points(),) * PRESSES, mias_print(careless=True).agreement)
+  careless = OtherPrint(uuid4(), EVE, Finger.RIGHT_THUMB, (CLEAN,) * PRESSES, mias_print(careless=True).agreement)
   on_both = {MIA_PRINT: (0, 0, SIMILAR, 0, SIMILAR), careless.print_id: (SIMILAR,) * PRESSES}
   await bob_registers(kiosk)
   await kiosk.ctl.on_scanner_event(gallery(mias_print(), careless))
   for i in range(PRESSES):
     p = press(i)
-    await pressed(kiosk, Press(i, p.minutiae, p.probe, p.vs_session, on_both if i < 2 else {}), mias_print(), careless)  # noqa: PLR2004
+    await pressed(kiosk, replace(p, vs_prints=on_both if i < 2 else {}), mias_print(), careless)  # noqa: PLR2004
   await kiosk.ctl.ask_admin()
   await kiosk.ctl.on_scanner_event(matched(ADA))
   await kiosk.ctl.allow()
@@ -797,13 +802,13 @@ async def test_the_resembled_print_approves_no_review_of_it(kiosk: Kiosk) -> Non
   # Case C against an admin's print: the registrant's own finger can be identified as that print, so it mustn't pass
   # the admin check, on the prompt or on its PIN pad. The admin's other fingers and PIN still do.
   ada_print = uuid4()
-  adas = OtherPrint(ada_print, ADA, Finger.LEFT_INDEX, (points(),) * PRESSES, mias_print().agreement)
+  adas = OtherPrint(ada_print, ADA, Finger.LEFT_INDEX, (CLEAN,) * PRESSES, mias_print().agreement)
   await bob_registers(kiosk)
   await kiosk.ctl.on_scanner_event(gallery(adas))
   for i in range(PRESSES):
     p = press(i)
     like_ada = {ada_print: (0, 0, SIMILAR, 0, SIMILAR)} if i < 2 else {}  # noqa: PLR2004
-    await pressed(kiosk, Press(i, p.minutiae, p.probe, p.vs_session, like_ada), adas)
+    await pressed(kiosk, replace(p, vs_prints=like_ada), adas)
   blocked = kiosk.ctl.screen
   assert isinstance(blocked, TooSimilarBlocked)
   await kiosk.ctl.ask_admin()
@@ -822,14 +827,14 @@ async def test_the_resembled_print_approves_no_review_of_it(kiosk: Kiosk) -> Non
 async def test_no_print_the_finger_resembles_approves_its_review(kiosk: Kiosk) -> None:
   # Not only the most resembling print: the finger may be identified as a further case-C candidate or a flagged print.
   second, careless = uuid4(), uuid4()
-  adas = OtherPrint(second, ADA, Finger.LEFT_INDEX, (points(),) * PRESSES, mias_print().agreement)
-  adas_careless = OtherPrint(careless, ADA, Finger.RIGHT_INDEX, (points(),) * PRESSES, mias_print(careless=True).agreement)
+  adas = OtherPrint(second, ADA, Finger.LEFT_INDEX, (CLEAN,) * PRESSES, mias_print().agreement)
+  adas_careless = OtherPrint(careless, ADA, Finger.RIGHT_INDEX, (CLEAN,) * PRESSES, mias_print(careless=True).agreement)
   like = {MIA_PRINT: (0, 0, SIMILAR + 1, 0, SIMILAR), second: (0, 0, SIMILAR, 0, SIMILAR), careless: (SIMILAR,) * PRESSES}
   await bob_registers(kiosk)
   await kiosk.ctl.on_scanner_event(gallery(mias_print(), adas, adas_careless))
   for i in range(PRESSES):
     p = press(i)
-    await pressed(kiosk, Press(i, p.minutiae, p.probe, p.vs_session, like if i < 2 else {}), mias_print(), adas, adas_careless)  # noqa: PLR2004
+    await pressed(kiosk, replace(p, vs_prints=like if i < 2 else {}), mias_print(), adas, adas_careless)  # noqa: PLR2004
   blocked = kiosk.ctl.screen
   assert isinstance(blocked, TooSimilarBlocked) and blocked.verdict.other.print_id == MIA_PRINT
   await kiosk.ctl.ask_admin()
@@ -945,7 +950,7 @@ async def test_the_resembled_print_approves_no_forced_save(kiosk: Kiosk) -> None
   await kiosk.ctl.on_scanner_event(gallery())
   for i in range(PRESSES):
     p = press(i, agrees=i < PRESSES - 1)
-    await pressed(kiosk, Press(i, p.minutiae, p.probe, p.vs_session, {ada_print: (SIMILAR,)} if i == 0 else {}))
+    await pressed(kiosk, replace(p, vs_prints={ada_print: (SIMILAR,)} if i == 0 else {}))
   await kiosk.ctl.force_save()
   prompt = kiosk.ctl.screen
   assert isinstance(prompt, ApprovalPrompt)
@@ -1066,7 +1071,7 @@ async def test_flagged_print_alerts_without_advice_alone(kiosk: Kiosk, alerts: l
 
 
 async def test_an_allowed_c_alerts_its_flags_and_a_rejected_one_doesnt(kiosk: Kiosk, alerts: list[tuple[str, str]]) -> None:
-  careless = OtherPrint(uuid4(), EVE, Finger.RIGHT_THUMB, (points(),) * PRESSES, mias_print(careless=True).agreement)
+  careless = OtherPrint(uuid4(), EVE, Finger.RIGHT_THUMB, (CLEAN,) * PRESSES, mias_print(careless=True).agreement)
   on_both = {MIA_PRINT: (0, 0, SIMILAR, 0, SIMILAR), careless.print_id: (SIMILAR,) * PRESSES}
   for decide, alerted in ((kiosk.ctl.reject, 0), (kiosk.ctl.allow, 1)):
     await kiosk.ctl.cancel()
@@ -1074,7 +1079,7 @@ async def test_an_allowed_c_alerts_its_flags_and_a_rejected_one_doesnt(kiosk: Ki
     await kiosk.ctl.on_scanner_event(gallery(mias_print(), careless))
     for i in range(PRESSES):
       p = press(i)
-      await pressed(kiosk, Press(i, p.minutiae, p.probe, p.vs_session, on_both if i < 2 else {}), mias_print(), careless)  # noqa: PLR2004
+      await pressed(kiosk, replace(p, vs_prints=on_both if i < 2 else {}), mias_print(), careless)  # noqa: PLR2004
     review = kiosk.ctl.screen
     assert isinstance(review, TooSimilarReview) and review.verdict == TooSimilar(mias_print(), (0, 1, 2, 3, 4), (careless,), ())
     await kiosk.ctl.on_scanner_event(Merged(b"ann-new"))

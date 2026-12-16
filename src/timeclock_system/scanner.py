@@ -22,11 +22,11 @@ from uuid import UUID, uuid4
 # Third party imports
 from aeth_ext.errors import alert
 from timeclock_schema.enums import Finger, FingerprintMatcher, MatcherName, ScanResult  # dataclass annotations, evaluated at runtime
+from timeclock_schema.print_rules import Bars, OtherRef, Press
 
 # First party imports
 from timeclock_system.afis import AfisAnswer, AfisGalleryPrint, ScanImage, decide_afis
-from timeclock_system.matching import FAILURE_LIMIT, CancelToken, GalleryPrint, ScoringSession
-from timeclock_system.registration import OtherRef, Press
+from timeclock_system.matching import FAILURE_LIMIT, CancelToken, GalleryPrint, PressData, ScoringSession
 
 if TYPE_CHECKING:
   # Standard library imports
@@ -140,7 +140,7 @@ class RegisterGallery:
   """A REGISTER session began: every gallery print but the registrant's, which its presses are scored against."""
 
   others: tuple[OtherRef, ...]
-  resemblance_bar: int  # the session's, from `set_gallery` as it began
+  bars: Bars  # the session's, from `set_gallery` as it began
 
 
 @dataclass(frozen=True)
@@ -154,7 +154,7 @@ class Captured:
 class Pressed:
   """A REGISTER capture, scored against the session's earlier presses and the session's `others`; in capture order."""
 
-  press: Press
+  press: Press[PressData]
 
 
 @dataclass(frozen=True)
@@ -379,7 +379,8 @@ class Scanner:
     self._gallery: tuple[GalleryPrint, ...] = ()
     self._afis_gallery: tuple[AfisGalleryPrint, ...] = ()
     self._rules = MatchRules(0, 0, FingerprintMatcher.OLD, 0.0, 0.0)
-    self._resemblance_bar = 0
+    self._bars = Bars(0, 0, 0, 0, 0, 0)
+    self._resemblance_days = 0
     self._scoring: ScoringSession | None = None  # the REGISTER session's, until a mode change, merge or failure ends it
     self._outstanding = 0  # its captures not yet delivered
     self._idle: threading.Timer | None = None  # the capture's press timeout, while no results are out
@@ -466,14 +467,14 @@ class Scanner:
       scoring.close()
 
   def set_gallery(
-    self, prints: Sequence[GalleryPrint], afis: Sequence[AfisGalleryPrint], rules: MatchRules, resemblance_bar: int
+    self, prints: Sequence[GalleryPrint], afis: Sequence[AfisGalleryPrint], rules: MatchRules, bars: Bars, resemblance_days: int
   ) -> None:
     """Replace both galleries, restarting a running identify when their prints change; equal ones change nothing (R6).
 
     `afis` holds the covered prints of `prints`; its entries compare by print id and template identity, since every
     refresh builds new entries around the clock's cached templates.
-    Only an identify is restarted: a registration reads the gallery and `resemblance_bar` once as its session begins,
-    and cancelling it would lose the user's presses.
+    Only an identify is restarted: a registration reads the gallery, `bars` and `resemblance_days` (how far back other
+    people's scans count) once as its session begins, and cancelling it would lose the user's presses.
     New `rules` apply to the next decision, even in the running call: they only post-process its scores, so a matcher
     flip (spec §4.3) takes effect at once. A new order alone (every punch moves its employee first) applies from the next
     call: it isn't worth starting the reader over for.
@@ -481,7 +482,7 @@ class Scanner:
     gallery, afis_gallery = tuple(prints), tuple(afis)
     afis_key = tuple((a.print_id, tuple(map(id, a.templates))) for a in afis_gallery)
     with self._lock:
-      self._rules, self._resemblance_bar = rules, resemblance_bar
+      self._rules, self._bars, self._resemblance_days = rules, bars, resemblance_days
       # The held gallery keeps its templates alive, so their ids can't be reused by new ones.
       held = tuple((a.print_id, tuple(map(id, a.templates))) for a in self._afis_gallery)
       if gallery == self._gallery and afis_key == held:
@@ -782,15 +783,19 @@ class Scanner:
       if self._stopping or self._mode_changes != mode_changes or self._merge is not None:
         return  # a queued merge runs first
       others = tuple(p for p in self._gallery if p.employee_id != self._registrant)
-      bar = self._resemblance_bar
+      bars = self._bars
       scoring = ScoringSession(
-        self._matching, others, bar, lambda press: self._delivered(scoring, press), lambda: self._scoring_failed(scoring)
+        self._matching,
+        others,
+        bars.resemblance_bar,
+        lambda press: self._delivered(scoring, press),
+        lambda: self._scoring_failed(scoring),
       )
       self._scoring, self._outstanding = scoring, 0
       self._session, self._next_press = mode_changes, 0
-      self._post(RegisterGallery(tuple(OtherRef(p.print_id, p.employee_id, p.finger) for p in others), bar))
+      self._post(RegisterGallery(tuple(OtherRef(p.print_id, p.employee_id, p.finger) for p in others), bars))
 
-  def _delivered(self, scoring: ScoringSession, press: Press) -> None:
+  def _delivered(self, scoring: ScoringSession, press: Press[PressData]) -> None:
     # A matcher thread, under the session's lock: a press of the current session is posted; the last one out restarts
     # the press timeout.
     with self._lock:
