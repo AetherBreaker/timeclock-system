@@ -24,6 +24,7 @@ well as their prints (D13).
 - Under `sourceafis` and `sourceafis_any`, registration judges presses by the same rules as today, scored by
   SourceAFIS, with the same screens and outcomes (D5, D12).
 - Refinement selects only scans that pass the same rules (D8), and its screen stays on top (D9).
+- Refinement becomes a targeted tool for problem cases: a run works only on the fingers it names (D19).
 - One copy of the rules and one set of settings serve the clock and the backend (D10), in timeclock-schema (D16).
 
 **Non-goals:**
@@ -37,6 +38,7 @@ well as their prints (D13).
 - Any change under `old`. Flipping the switch back must give exactly today's registration (D7, C1).
 - Any bozorth3 number carried over (D11).
 - Biometric data outliving the scan log's 28 days, or reaching a log line, a run's results or the repo.
+- Refinement running on everyone, by default or on a schedule, or on any finger nobody pointed it at (D19).
 
 ## 3. Constraints
 
@@ -97,7 +99,8 @@ An ex-employee's prints and scans never hold back anyone else's registration or 
 - its punch has no `punch_corrections` row.
 
 This is the refine job's `_SCANS` rule without the wait. Each confirmed scan counts for the fingerprint its deciding
-matcher picked. Everything the scan log still holds counts, which is 28 days (C3).
+matcher picked. Scans from the last `afis_resemblance_days` count (D18): 28 by default, everything the log keeps
+(C3, C16). It is the knob for speed: fewer days, fewer scans to score.
 
 ### 4.2 Registration
 
@@ -152,13 +155,28 @@ confirmed scan of those fingers. This runs on the matcher threads while the next
 - **The registrant's wait:** only the last press's verdict waits for its scoring. Under the SourceAFIS rules, no
   bozorth3 scoring of the gallery happens, which takes back part of that time.
 
-The builder times a press's scoring on the dev clock with a production-sized scan set. If it passes 3 s, they report
-it to the owner rather than dropping a direction, because a direction changes what the bars were tuned on (C8).
+**The measure goes to the owner before anything else** (D17). The builder times a press's scoring on the dev clock
+with a production-sized scan set. As soon as they have that number, the work stops and the number goes to the owner,
+whatever it is. Nothing after it in the release order goes ahead until the owner says so. If the speed needs bringing
+down, `afis_resemblance_days` is the setting to turn. Dropping a score direction is not a fix, because it changes what
+the bars were tuned on.
 
 ### 4.3 Refinement
 
-Per finger, the candidates are the same as today: the week pool, plus the current scan-built version's images
-(switchover design §4.6). Then:
+**Targeted runs** (D19). Refinement is a tool for problem cases, so a run works only on the fingers it names (C14):
+
+- A run request names one or more fingers, each by employee and finger. A finger without a SourceAFIS version can be
+  named, which gives it one.
+- A request that names no finger is refused. There is no run over everyone.
+- A named finger on hold is still skipped until its hold is cleared, as today.
+- The weekly run goes, because it is a run over everyone (C15):
+  - The backend stops scheduling it.
+  - The clocks stop reading `afis_refine_weekly`.
+  - A later migration drops the column once no clock reads it.
+- The operations SQL gets a one-liner to request a run for a named finger, and loses the weekly lines.
+
+For each named finger, the candidates are the same as today: the week pool, plus the current scan-built version's
+images (switchover design §4.6). Then:
 
 1. **Each candidate is checked.** It must pass its own checks and must not resemble another person's finger, as §4.1
    defines both. Here *another person* means an employee other than the finger's own. A failing candidate is skipped
@@ -180,7 +198,7 @@ Per finger, the candidates are the same as today: the week pool, plus the curren
 4. **The rest is today's:** the unchanged check, the screen (`afis_refine_screen_bar`, 40, on top: D9) and the write.
 
 The current version's images are judged like any other candidate. If one of them now fails, the run may choose a
-different set and replace the print, as refinement already does today (C5).
+different set and replace the named finger's print, as refinement already does today (C5).
 
 **Results:** a run's results gain how many candidates were skipped for each reason (off centre, too few detail points,
 too many, resembles someone) and how many picks agreement dropped. That shows the owner how often scans miss the
@@ -198,7 +216,10 @@ One set of `config.settings` columns serves both the clock and the backend (D10,
 | `afis_agreement_bar` | real | 40 |
 | `afis_agreement_needed` | int | 1 |
 | `afis_resemblance_bar` | real | 35 |
+| `afis_resemblance_days` | int | 28 |
 
+- `afis_resemblance_days` (D18, C16) is how far back the scan check looks. 0 turns the scan check off and leaves
+  prints only. The log keeps 28 days, so a larger value counts as 28.
 - `afis_max_detail_points` must be at least `afis_min_detail_points`.
 - `afis_agreement_needed` must be 0 to 4, and less than `afis_refine_scans`.
 - The `registration_*` columns stay, for `old` (D7).
@@ -209,8 +230,9 @@ One set of `config.settings` columns serves both the clock and the backend (D10,
 A new module in timeclock-schema holds the rules as pure code (D16). It does no matching and has no dependency on
 timeclock-afis: callers measure and score, and the module decides. It holds:
 
-- **The bars:** a value with the six numbers, built from `Settings` for either matcher: the `registration_*` columns
-  for `old`, the `afis_*` columns for SourceAFIS. Scores are floats.
+- **The bars:** a value with the six bar numbers, built from `Settings` for either matcher: the `registration_*`
+  columns for `old`, the `afis_*` columns for SourceAFIS. Scores are floats. `afis_resemblance_days` decides which scans
+  the callers load, so it isn't among the bars.
 - **Press checks:** a press's centring offset, from its points and frame size, and its failure, if any, from its
   detail-point count and offset.
 - **Agreement:** the members of a set agreeing with too few of the others, given the set's agreement matrix.
@@ -242,6 +264,11 @@ screens.
   editor role gets nothing.
 - **Prune:** 0012's prune function also deletes the rows of the scans whose biometrics it clears. A template never
   outlives its image's 28 days, whether or not the backend is running.
+- **Refine runs** (C14): `backend.afis_refine_runs` gains the fingers a run is for (fingerprint ids). A new request
+  without one is refused, by the database if the builder can do it without touching past rows, otherwise by the
+  backend, which marks the run failed. `requested_by` keeps 'owner' only for new rows.
+- **Weekly** (C15): `afis_refine_weekly` stays in this migration, unread. A later migration drops it once every clock
+  runs a version that doesn't select it.
 
 ## 7. timeclock-afis (0.3.0)
 
@@ -255,7 +282,9 @@ release on SFTPyPI.
 - **Rules:** `registration.py`'s logic is imported from the schema module.
 - **Store:** `afis_scan_templates` is mirrored into the local store (catch-up and per-row apply), then deserialized and
   cached like the SourceAFIS gallery. The clock also drops its own copies past 28 days by `at`, so a clock that stays
-  offline doesn't keep them longer than the database does.
+  offline doesn't keep them longer than the database does. A registration loads the scans within
+  `afis_resemblance_days`.
+- **Settings select:** gains the §4.4 columns and loses `afis_refine_weekly`.
 - **Scoring under SourceAFIS:** each press's template is extracted from its image. Its jobs are:
   - agreement with the earlier presses;
   - the other covered fingers' versions;
@@ -275,10 +304,11 @@ release on SFTPyPI.
   - it deletes rows whose scans are no longer confirmed.
 
   The refine job and the upkeep share one copy of the confirmed-scan rule.
-- **Refinement** follows §4.3. A run first brings the table up to date. Other people's confirmed scans, for both the
-  resemblance check and the screen, then come from the table, already extracted; their prints come from the active
-  versions.
-- **Results** gain §4.3's counts.
+- **Refinement** follows §4.3, for the run's named fingers only. A run first brings the table up to date. Other
+  people's confirmed scans then come from the table, already extracted: those within `afis_resemblance_days` for the
+  resemblance check, and all of them for the screen, as today. Their prints come from the active versions.
+- **Weekly:** the weekly job, its schedule and the listener's handling of `afis_refine_weekly` are removed (C15).
+- **Results** gain §4.3's counts and the fingers the run was for.
 
 ## 10. Approaches considered
 
@@ -312,8 +342,12 @@ On `timeclock_test`:
     admin review;
   - punch several times as the first employee before the second registration, so scan pairs count too.
 - **The switch:** flip to `old`, and a registration behaves as today.
-- **Speed:** time a press's scoring against a production-sized scan set (§4.2, C8).
-- **Refinement:** run it by hand (wait days 0 on `timeclock_test`), and read the new counts in its results.
+- **Speed:** time a press's scoring against a production-sized scan set, then stop and send the owner the measure
+  (§4.2, D17).
+- **Refinement** (wait days 0 on `timeclock_test`):
+  - run it for one named finger, and only that finger changes;
+  - read the new counts in its results;
+  - a request naming no finger is refused.
 
 ## 12. Left to the builder
 
@@ -328,12 +362,13 @@ On `timeclock_test`:
 
 1. Under `old`, registration runs today's bozorth3 rules and settings unchanged.
 2. The backend keeps a table of confirmed scans' templates, which the clocks mirror (§10).
-3. Resemblance looks at everything the scan log holds: 28 days.
+3. By default, resemblance looks at everything the scan log holds: 28 days.
 4. Every score is the higher of the two directions.
-5. Refinement still replaces a print when a run builds a different passing set. Put to the owner and not corrected.
+5. Refinement still replaces a named finger's print when a run builds a different passing set. Put to the owner and
+   not corrected.
 6. Scan pairs never flag a print, but always count toward cases A and C.
 7. Refinement's results count skipped candidates by reason.
-8. A press's scoring over 3 s on the dev clock goes to the owner before any direction is dropped.
+8. Superseded by the owner's D17.
 9. The template table is kept in step every 5 minutes.
 10. Case B judges and flags any active version, whether it was built from presses or from scans.
 11. Refinement decides which pairs count the way registration does, so a stray template in someone else's print
@@ -342,6 +377,12 @@ On `timeclock_test`:
     today.
 13. Only people the clocks match against count as another person: the clock's gallery on the clock, and active
     employees on the backend.
+14. A refine run names its fingers, each by employee and finger. It may name several, uncovered ones included. A
+    request naming none is refused, and a held finger stays skipped even when named.
+15. The weekly refine run is removed, since it is a run over everyone. Its column is dropped later, once no clock
+    reads it.
+16. The scan window is `afis_resemblance_days`, default 28. 0 turns the scan check off. It applies on the clock and in
+    refinement alike.
 
 ## 14. Release order
 
@@ -349,8 +390,10 @@ On `timeclock_test`:
 2. **timeclock-schema**, with the module and migration 0034.
 3. **Backend release** that bumps the schema and timeclock-afis and carries the upkeep and the refinement changes.
    This is what takes the migration to both databases. Check on `timeclock_test` that the table fills, and run
-   refinement by hand.
-4. **Clock release** to the dev clock, then the tests in §11.
+   refinement by hand for one named finger.
+4. **Clock release** to the dev clock. Time a press's scoring first, then **stop and send the owner the measure**
+   (D17). The rest of §11 and everything after it wait for the owner's word.
 5. **Production clocks** by release-and-pin.
+6. **Later:** the migration that drops `afis_refine_weekly`, once every clock runs step 5's version.
 
 Between steps 3 and 5, the production clocks keep today's bozorth3 registration, and the table fills ahead of them.
