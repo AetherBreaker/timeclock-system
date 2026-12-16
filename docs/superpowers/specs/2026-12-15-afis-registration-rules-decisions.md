@@ -45,6 +45,9 @@ decisions come first, then Claude's own calls, which the owner can overturn whil
 14. **The rules change the systems, not anyone's existing print** (2026-12-15). Registration and refinement build
     new prints by them; prints already in use are not judged, flagged or replaced because of them. Not yet: any later
     review of existing prints is the owner's call.
+15. **The SourceAFIS bars** (2026-12-16), from a replay of production scans and prints: a press's detail points must
+    centre within 80 px; it must have 15 to 80 detail points; each kept press needs at least 1 other press scoring 40
+    or more against it. Resemblance's bar is 35 (13).
 
 ## Claude's calls (proposed, not yet approved)
 
@@ -57,4 +60,3 @@ decisions come first, then Claude's own calls, which the owner can overturn whil
 
 - How far back resemblance looks at other people's scans (13). The replay used every confirmed scan kept so far.
 - Where the shared rules live, so the clock and the backend apply one copy.
-- The SourceAFIS values of the bars, from a replay of production scans and prints.
