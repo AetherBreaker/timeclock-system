@@ -1708,12 +1708,12 @@ wheels = [
 
 [[package]]
 name = "timeclock-afis"
-version = "0.3.0"
+version = "0.4.0"
 source = { registry = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+simple" }
-sdist = { url = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+f/bf4/813b52b9c68d4/timeclock_afis-0.3.0.tar.gz", hash = "sha256:bf4813b52b9c68d48d0c61646cd51df418210514c9164bca5eff4a1dec95e9e0" }
+sdist = { url = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+f/ba2/992a4f605dd99/timeclock_afis-0.4.0.tar.gz", hash = "sha256:ba2992a4f605dd994805a85e4609ed0d2d856428c76aab6ba8da0bca83dbed38" }
 wheels = [
-    { url = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+f/332/f49bebe437268/timeclock_afis-0.3.0-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:332f49bebe437268e65588ba2d420c2b2a6cfbeb927fbfe8d8ef34c6d43baebc" },
-    { url = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+f/f39/2b4d8ea1c425b/timeclock_afis-0.3.0-cp314-cp314-win_amd64.whl", hash = "sha256:f392b4d8ea1c425b54eab3f6b4be1e84f1c5a472ea6790db14e0ea485a35f826" },
+    { url = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+f/1fb/25b469e7ed0ac/timeclock_afis-0.4.0-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:1fb25b469e7ed0acf5530bbfc059fab7dea43ce21960de32d2a17e74813316cd" },
+    { url = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+f/76f/7a0a69da29745/timeclock_afis-0.4.0-cp314-cp314-win_amd64.whl", hash = "sha256:76f7a0a69da29745c8315cd6e00afcaff7bc0b4739d8b6f68479692031e30bca" },
 ]
 
 [[package]]
@@ -1835,7 +1835,7 @@ requires-dist = [
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3.6" },
     { name = "pycairo", marker = "sys_platform == 'linux'", specifier = ">=1.29.2", index = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+simple" },
     { name = "pygobject", marker = "sys_platform == 'linux'", specifier = ">=3.58.1", index = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+simple" },
-    { name = "timeclock-afis", specifier = ">=0.3.0", index = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+simple" },
+    { name = "timeclock-afis", specifier = ">=0.4.0", index = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+simple" },
     { name = "timeclock-libfprint", marker = "sys_platform == 'linux'", specifier = ">=1.94.100.post4", index = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+simple" },
     { name = "timeclock-schema", specifier = ">=0.24.0", index = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+simple" },
     { name = "uvicorn", specifier = ">=0.54,<0.55" },
