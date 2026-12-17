@@ -144,6 +144,7 @@ def serve(project_name: str) -> None:  # noqa: C901, PLR0915 - one linear wiring
     keep("Heartbeat", heartbeat_loop(settings.heartbeat_path, scanner.busy_seconds, tz=settings.tz))
     keep("Recorder watch", recorder_watch_loop(settings.status_dir, send_alert, tz=settings.tz))
     keep("Week rollover", clock.run_week_rollover())
+    keep("Scan template drop", clock.run_scan_template_drop())
     keep("Screen timer", tick_forever())
     write_status(settings.status_dir, "Ready")
 

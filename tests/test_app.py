@@ -4,7 +4,7 @@ import importlib
 import inspect
 import sys
 import types
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, override
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -14,8 +14,8 @@ import pytest
 import uvicorn
 from pydantic import SecretBytes, SecretStr
 from timeclock_schema.enums import AfisPrintSource, EmployeeRole, Finger, FingerprintMatcher, ScanResult
-from timeclock_schema.models import AfisPrint, Employee, Fingerprint, Settings
-from timeclock_schema.print_rules import Bars
+from timeclock_schema.models import AfisPrint, AfisScanTemplate, Employee, Fingerprint, Settings
+from timeclock_schema.print_rules import SCAN_DAYS, Bars
 
 # First party imports
 from timeclock_system.clock import Clock
@@ -215,6 +215,15 @@ async def test_a_settings_change_reaches_the_scanner_margin_minimum_and_bar(wire
 
 def test_the_scanner_loads_scans_from_the_clock(wired_scanner: dict[str, Any]) -> None:
   assert wired_scanner["scanner_kwargs"]["scans"] == wired_scanner["clock"].afis_scans
+
+
+async def test_startup_drops_scan_templates_past_the_retention(wired_scanner: dict[str, Any]) -> None:
+  store = wired_scanner["clock"]._store
+  at = datetime.now(UTC) - timedelta(days=SCAN_DAYS + 1)
+  store.upsert_afis_scan_template(AfisScanTemplate(id=uuid4(), fingerprint_id=uuid4(), employee_id=1, at=at, template=None))
+  [startup] = wired_scanner["startup"]
+  await invoke_like_nicegui(startup)
+  assert store.afis_scan_templates(at - timedelta(days=1)) == []
 
 
 async def test_a_slow_gallery_read_never_puts_older_settings_back(

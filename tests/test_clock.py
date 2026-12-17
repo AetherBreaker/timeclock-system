@@ -64,6 +64,7 @@ from timeclock_system.store import LocalStore
 if TYPE_CHECKING:
   # Standard library imports
   from collections.abc import Iterator, Sequence
+  from uuid import UUID
 
   # Third party imports
   from timeclock_schema.rules import RuleContext
@@ -1144,3 +1145,24 @@ def test_afis_scans_reuses_deserialized_templates(env: Env, monkeypatch: pytest.
   assert len(calls) == len(rows)
   assert [a.template for a in again] == [f.template for f in first]
   assert all(a.template is f.template for a, f in zip(again, first, strict=True))
+
+
+class Done(Exception):  # noqa: N818  # ends a loop under test
+  pass
+
+
+async def test_scan_templates_past_the_retention_drop_at_start_and_hourly(env: Env) -> None:
+  # With no registration to run `afis_scans`: spec §8's 28 days hold on an idle or offline clock too.
+  _, ageing, fresh = put_scan_templates(env, [29, 28 - 1.5 / 24, 1])  # `ageing` passes 28 days in the loop's second hour
+  stored: list[list[UUID]] = []
+
+  async def sleep(secs: float) -> None:
+    assert secs == timedelta(hours=1).total_seconds()
+    stored.append([r.id for r in env.store.afis_scan_templates(env.now - timedelta(days=60))])
+    if len(stored) == 3:  # noqa: PLR2004
+      raise Done
+    env.now += timedelta(seconds=secs)
+
+  with pytest.raises(Done):
+    await env.clock.run_scan_template_drop(sleep=sleep)
+  assert stored == [[ageing.id, fresh.id], [ageing.id, fresh.id], [fresh.id]]
