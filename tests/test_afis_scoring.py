@@ -325,6 +325,26 @@ def test_a_failing_job_is_retried_then_fails_the_session_once(
   assert (rec.failed, rec.delivered, attempts[0]) == (1, [], FAILURE_LIMIT)
 
 
+def test_an_error_past_the_scoring_reaches_threading_excepthook_and_ends_the_registration(
+  start: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  # Not a scoring failure, which is retried: a bug the pool's future would bury, here in the delivery.
+  hooked: list[BaseException | None] = []
+  bug = RuntimeError("a bug")
+
+  def deliver(_rec: Recorder, _press: Press[PressData]) -> None:
+    raise bug
+
+  monkeypatch.setattr(threading, "excepthook", lambda args: hooked.append(args.exc_value))
+  monkeypatch.setattr(Recorder, "deliver", deliver)
+  session, rec = start([finger(2, "0b")])
+  session.add(0, b"p0", image("0a"))
+  rec.wait(lambda: rec.failed == 1)
+  session.add(1, b"p1", image("0b"))  # a no-op once it failed
+  time.sleep(0.2)
+  assert (hooked, rec.failed) == ([bug], 1)
+
+
 def test_fewer_threads_than_the_failure_limit_are_refused() -> None:
   rec = Recorder()
   with pytest.raises(ValueError, match="a queued retry may never start"):

@@ -83,8 +83,8 @@ class AfisScoringSession:
 
   `others` are every covered print but the registrant's; `scans` are confirmed scans of those fingers only. Like
   `ScoringSession`'s, `deliver` gets each scored `Press` in capture order and `fail` is called once at `failure_limit`
-  failures, both under the session's lock: from a pool thread or a deadline's timer, or from `add`'s caller for a press
-  with no template. After `close`, or after `fail`, neither is called again.
+  failures or on a bug in a pool thread, both under the session's lock: from a pool thread or a deadline's timer, or
+  from `add`'s caller for a press with no template. After `close`, or after `fail`, neither is called again.
 
   A failed job is retried. A run of a job not back within `deadline` is stopped through its `Cancel`, counted as a
   failure and retried (D20, the old matcher's rule without its grace): a stuck call keeps its pool thread, so with no
@@ -200,31 +200,40 @@ class AfisScoringSession:
     self._pool.submit(self._run, job)
 
   def _run(self, job: _Job) -> None:
-    # A pool thread: scored outside _lock, recorded and delivered under it. A scoring failure is handled here: in the
-    # pool's future no one would see it. A run its deadline dropped ends as nothing: the deadline counted it.
-    run = _Run()
-    timer = threading.Timer(self._deadline, self._on_deadline, args=(job, run))
-    timer.daemon = True
-    timer.start()
-    failure: str | None = None  # the error's type only (R15), and no traceback kept alive with the job
+    # A pool thread: scored outside _lock, recorded and delivered under it. Nothing may escape: in the pool's future no
+    # one would see it. A run its deadline dropped ends as nothing: the deadline counted it.
     try:
-      result = self._score(job, run.cancel)
-    except KeyboardInterrupt, SystemExit:
-      raise
-    except BaseException as e:  # noqa: BLE001  # every failure counts toward the limit; pyo3's PanicException is a BaseException
-      result, failure = None, type(e).__name__
-    finally:
-      timer.cancel()
-    with self._lock:
-      if self._closed or run.settled:
-        return
-      run.settled = True
-      if failure is None:
-        self._record(job, result)
-        self._deliver_ready()
-        return
-      LOGGER.warning("Registration SourceAFIS scoring failed (%s, %s job), retrying", failure, job.kind)
-      self._count_failure(job)
+      run = _Run()
+      timer = threading.Timer(self._deadline, self._on_deadline, args=(job, run))
+      timer.daemon = True
+      timer.start()
+      failure: str | None = None  # the error's type only (R15), and no traceback kept alive with the job
+      try:
+        result = self._score(job, run.cancel)
+      except KeyboardInterrupt, SystemExit:
+        raise
+      except BaseException as e:  # noqa: BLE001  # every failure counts toward the limit; pyo3's PanicException is a BaseException
+        result, failure = None, type(e).__name__
+      finally:
+        timer.cancel()
+      with self._lock:
+        if self._closed or run.settled:
+          return
+        run.settled = True
+        if failure is None:
+          self._record(job, result)
+          self._deliver_ready()
+          return
+        LOGGER.warning("Registration SourceAFIS scoring failed (%s, %s job), retrying", failure, job.kind)
+        self._count_failure(job)
+    except BaseException as e:  # noqa: BLE001  # a bug, not a scoring failure: retrying it can't help
+      # To threading.excepthook (aeth_ext's alerts with the traceback) as a thread's own error would go, and outside
+      # _lock: its fatal shutdown closes this session. Then the registration ends, unless that closed it already.
+      threading.excepthook(threading.ExceptHookArgs((type(e), e, e.__traceback__, threading.current_thread())))
+      with self._lock:
+        if not self._closed:
+          self._close_locked()
+          self._fail()
 
   def _on_deadline(self, job: _Job, run: _Run) -> None:
     # The run's timer thread, so an error here reaches threading.excepthook. `ScoringSession._on_deadline`'s rule. A run is
