@@ -57,7 +57,7 @@ from timeclock_system.store import AFIS_GRACE
 
 if TYPE_CHECKING:
   # Standard library imports
-  from collections.abc import Callable, Iterable, Sequence
+  from collections.abc import Awaitable, Callable, Iterable, Sequence
   from uuid import UUID
   from zoneinfo import ZoneInfo
 
@@ -82,6 +82,7 @@ type Record = Punch | Fingerprint | Employee | FingerprintBypass | FingerprintCh
 
 _UNKNOWN_EMPLOYEE = "Unknown employee"
 _BLOCK = 10000  # clock n hands out n*10000+1 .. n*10000+9999 (§6.4)
+_SCAN_DROP_SECS = 3600  # hourly: a stored scan template outlives SCAN_DAYS by an hour at most
 _PHONE_PUNCTUATION = re.compile(r"[\s().-]")
 
 
@@ -846,6 +847,16 @@ class Clock:
     self._scan_templates = {sid: t for sid, t in self._scan_templates.items() if sid in live}
     self._scan_unreadable &= live
     return scans
+
+  async def run_scan_template_drop(self, *, sleep: Callable[[float], Awaitable[None]] = asyncio.sleep) -> None:
+    """Drop stored scan templates past `SCAN_DAYS` now and hourly, forever, as `afis_scans` runs only at a registration.
+
+    Spec §8: an idle or offline clock keeps none longer than the database does. The scanner thread's cache is left to
+    `afis_scans`: it holds only what the last registration loaded, and dies with the process.
+    """
+    while True:
+      await asyncio.to_thread(self._store.drop_afis_scan_templates, self._now() - timedelta(days=SCAN_DAYS))
+      await sleep(_SCAN_DROP_SECS)
 
   # -- weekly prune -------------------------------------------------------------------------------------------------
 
