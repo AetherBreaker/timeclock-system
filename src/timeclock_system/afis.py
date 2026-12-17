@@ -1,16 +1,18 @@
 """SourceAFIS as the clock uses it: the scanner's resolution and image, the gallery, scoring and its own result."""
 
 # Standard library imports
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final, Protocol
 
 # Third party imports
-from timeclock_afis import Matcher, Template
+from timeclock_afis import Cancel, Matcher, Template
 from timeclock_schema.enums import ScanResult
 
 if TYPE_CHECKING:
   # Standard library imports
-  from collections.abc import Mapping, Sequence
+  from collections.abc import Generator, Mapping, Sequence
   from uuid import UUID
 
   # Third party imports
@@ -18,6 +20,22 @@ if TYPE_CHECKING:
 
 SCAN_DPI: Final = 512.0
 """The reader's image resolution, given to every `Template.from_image` and so to what is stored."""
+
+AFIS_CALL_LIMIT_SECS: Final = 5.0
+"""A punch's or a press's SourceAFIS work normally takes well under a second; past this it is stopped (D20)."""
+
+
+@contextmanager
+def time_limit(seconds: float) -> Generator[Cancel]:
+  """A fresh `Cancel` that a daemon timer sets after `seconds`; the timer is cancelled however the block ends."""
+  cancel = Cancel()
+  timer = threading.Timer(seconds, cancel.cancel)
+  timer.daemon = True
+  timer.start()
+  try:
+    yield cancel
+  finally:
+    timer.cancel()
 
 
 @dataclass(frozen=True)
@@ -77,21 +95,25 @@ class AfisAnswer:
 class AfisScorer(Protocol):
   """Scores a scan's image against the SourceAFIS gallery."""
 
-  def score(self, image: ScanImage, gallery: Sequence[AfisGalleryPrint]) -> dict[UUID, float] | None:
-    """Return every print's score, or None when no template could be made from `image`."""
+  def score(self, image: ScanImage, gallery: Sequence[AfisGalleryPrint], cancel: Cancel) -> dict[UUID, float] | None:
+    """Return every print's score, or None when no template could be made from `image`; `Cancelled` once `cancel` is set."""
     ...
 
 
 class SourceAfisScorer:
   """The real scorer: the scan is the probe, and a print scores the best of its templates (spec §4.1)."""
 
-  def score(self, image: ScanImage, gallery: Sequence[AfisGalleryPrint]) -> dict[UUID, float] | None:
-    """Return every print's score, or None when SourceAFIS can't extract a template from `image`."""
+  def score(self, image: ScanImage, gallery: Sequence[AfisGalleryPrint], cancel: Cancel) -> dict[UUID, float] | None:
+    """Return every print's score, or None when SourceAFIS can't extract a template from `image`.
+
+    Raises:
+      Cancelled: `cancel` was set: a time limit, not an unreadable image, so it isn't caught here.
+    """
     try:
-      matcher = Matcher(Template.from_image(image.data, image.width, image.height, SCAN_DPI))
+      matcher = Matcher(Template.from_image(image.data, image.width, image.height, SCAN_DPI, cancel=cancel), cancel=cancel)
     except ValueError:
       return None
-    return {p.print_id: max((matcher.match(t) for t in p.templates), default=0.0) for p in gallery}
+    return {p.print_id: max((matcher.match(t, cancel=cancel) for t in p.templates), default=0.0) for p in gallery}
 
 
 def decide_afis(

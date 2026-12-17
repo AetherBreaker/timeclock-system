@@ -16,15 +16,15 @@ from uuid import uuid4
 
 # Third party imports
 import pytest
-from timeclock_afis import Matcher, Template
+from timeclock_afis import Cancel, Cancelled, Matcher, Template
 from timeclock_schema.enums import Finger
 from timeclock_schema.print_rules import Bars, OtherPrint, Press, off_centre
 
 # First party imports
 from timeclock_system import afis_scoring
-from timeclock_system.afis import SCAN_DPI, AfisGalleryPrint, AfisScan, ScanImage
+from timeclock_system.afis import AFIS_CALL_LIMIT_SECS, SCAN_DPI, AfisGalleryPrint, AfisScan, ScanImage
 from timeclock_system.afis_scoring import AFIS_THREADS, AfisScoringSession
-from timeclock_system.matching import FAILURE_LIMIT, PressData
+from timeclock_system.matching import FAILURE_LIMIT, JOB_DEADLINE_SECS, PressData
 
 if TYPE_CHECKING:
   # Standard library imports
@@ -37,6 +37,9 @@ TICK = 0.02  # a wait on Windows can return up to a timer tick (~16 ms) early by
 BAR = 20.0
 BARS = Bars(centre_tolerance=80, min_detail_points=1, max_detail_points=80, agreement_bar=BAR, agreement_needed=1, resemblance_bar=BAR)
 TIMING = "Registration press %d scored in %d ms against %d print templates and %d scans"
+LIMIT = 0.1  # a deadline or read limit the fixtures' real calls, a few ms each, stay well inside
+STOPPED = "Registration SourceAFIS scoring: a %s job ran past %g s and was stopped"
+FAILED = "Registration SourceAFIS scoring failed (%s, %s job), retrying"
 
 
 def image(name: str) -> ScanImage:
@@ -96,6 +99,21 @@ def no_pool_threads() -> bool:
   return not any(t.name.startswith("matcher-afis") for t in threading.enumerate())
 
 
+def stall(cancel: Cancel | None) -> bool:
+  """Block until `cancel` is set, as a stuck call would until its stop; False if it never is within WAIT."""
+  assert cancel is not None, "the call wasn't given its stop"
+  deadline = time.monotonic() + WAIT
+  while not cancel.cancelled:
+    if time.monotonic() > deadline:
+      return False
+    time.sleep(0.005)
+  return True
+
+
+def records(caplog: pytest.LogCaptureFixture, msg: str) -> list[logging.LogRecord]:
+  return [r for r in caplog.records if r.msg == msg]
+
+
 type Start = Callable[..., tuple[AfisScoringSession, Recorder]]
 
 
@@ -110,9 +128,21 @@ def start() -> Iterator[Start]:
     *,
     threads: int = AFIS_THREADS,
     failure_limit: int = FAILURE_LIMIT,
+    deadline: float = JOB_DEADLINE_SECS,
+    read_limit: float = AFIS_CALL_LIMIT_SECS,
   ) -> tuple[AfisScoringSession, Recorder]:
     rec = Recorder()
-    session = AfisScoringSession(others, scans, BARS, rec.deliver, rec.fail, threads=threads, failure_limit=failure_limit)
+    session = AfisScoringSession(
+      others,
+      scans,
+      BARS,
+      rec.deliver,
+      rec.fail,
+      threads=threads,
+      failure_limit=failure_limit,
+      deadline=deadline,
+      read_limit=read_limit,
+    )
     made.append(session)
     return session, rec
 
@@ -128,13 +158,13 @@ def test_presses_arrive_in_capture_order(start: Start, monkeypatch: pytest.Monke
   class Slow:
     """Press 0's match against the gallery's template takes 0.3 s; every other is at once."""
 
-    def __init__(self, probe: Template) -> None:
-      self.inner, self.slow = Matcher(probe), probe.to_bytes() == slow_probe
+    def __init__(self, probe: Template, *, cancel: Cancel | None = None) -> None:
+      self.inner, self.slow = Matcher(probe, cancel=cancel), probe.to_bytes() == slow_probe
 
-    def match(self, candidate: Template) -> float:
+    def match(self, candidate: Template, *, cancel: Cancel | None = None) -> float:
       if self.slow and candidate.to_bytes() == slow_candidate:
         time.sleep(0.3)
-      return self.inner.match(candidate)
+      return self.inner.match(candidate, cancel=cancel)
 
   monkeypatch.setattr(afis_scoring, "Matcher", Slow)
   session, rec = start([finger(2, "1a")])
@@ -167,10 +197,10 @@ def test_an_unreadable_press_is_delivered_with_no_detail_points(
 
   class Panicky:
     @staticmethod
-    def from_image(pixels: bytes, width: int, height: int, dpi: float) -> Template:
+    def from_image(pixels: bytes, width: int, height: int, dpi: float, *, cancel: Cancel | None = None) -> Template:
       if pixels == bad.data:
         raise Boom
-      return Template.from_image(pixels, width, height, dpi)
+      return Template.from_image(pixels, width, height, dpi, cancel=cancel)
 
   monkeypatch.setattr(afis_scoring, "Template", Panicky)
   x = finger(2, "0b")
@@ -195,10 +225,10 @@ def test_session_scores_are_the_higher_direction(start: Start, monkeypatch: pyte
   rank = {template(name).to_bytes(): r for name, r in (("0a", 5), ("2a", 1), ("0b", 2), ("1a", 7))}
 
   class Directional:
-    def __init__(self, probe: Template) -> None:
+    def __init__(self, probe: Template, *, cancel: Cancel | None = None) -> None:
       self.probe = rank[probe.to_bytes()]
 
-    def match(self, candidate: Template) -> float:
+    def match(self, candidate: Template, *, cancel: Cancel | None = None) -> float:
       return self.probe * 10.0 + rank[candidate.to_bytes()]
 
   monkeypatch.setattr(afis_scoring, "Matcher", Directional)
@@ -267,16 +297,16 @@ def test_a_failing_job_is_retried_then_fails_the_session_once(
   class Flaky:
     """Each match raises while `to_fail` lasts."""
 
-    def __init__(self, probe: Template) -> None:
-      self.inner = Matcher(probe)
+    def __init__(self, probe: Template, *, cancel: Cancel | None = None) -> None:
+      self.inner = Matcher(probe, cancel=cancel)
 
-    def match(self, candidate: Template) -> float:
+    def match(self, candidate: Template, *, cancel: Cancel | None = None) -> float:
       with lock:
         attempts[0] += 1
         if to_fail[0] > 0:
           to_fail[0] -= 1
           raise Boom
-      return self.inner.match(candidate)
+      return self.inner.match(candidate, cancel=cancel)
 
   monkeypatch.setattr(afis_scoring, "Matcher", Flaky)
   # One gallery print and no earlier press or scans: the prints job is the only one that matches.
@@ -295,17 +325,132 @@ def test_a_failing_job_is_retried_then_fails_the_session_once(
   assert (rec.failed, rec.delivered, attempts[0]) == (1, [], FAILURE_LIMIT)
 
 
+def test_a_job_past_its_deadline_is_stopped_and_retried(
+  start: Start, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+  calls = [0]
+
+  class Stuck:
+    """The first match is stuck until its stop, then raises as SourceAFIS does; every other is the real one."""
+
+    def __init__(self, probe: Template, *, cancel: Cancel | None = None) -> None:
+      self.inner = Matcher(probe, cancel=cancel)
+
+    def match(self, candidate: Template, *, cancel: Cancel | None = None) -> float:
+      calls[0] += 1
+      if calls[0] == 1 and stall(cancel):
+        raise Cancelled
+      return self.inner.match(candidate, cancel=cancel)
+
+  monkeypatch.setattr(afis_scoring, "Matcher", Stuck)
+  x = finger(2, "0b")
+  # One thread: the stopped run ends before its retry starts, so the test sees what its end does. A limit of 2: a second
+  # failure counted for the one stop would end the registration.
+  session, rec = start([x], threads=1, failure_limit=2, deadline=LIMIT)
+  session.add(0, b"p0", image("0a"))
+  rec.wait(lambda: len(rec.delivered) == 1)
+  assert rec.delivered[0].vs_prints[x.print_id][0] >= BAR  # the retry's real score
+  assert rec.failed == 0
+  assert [r.args for r in records(caplog, STOPPED)] == [("prints", LIMIT)]
+  assert records(caplog, FAILED) == []  # the stopped run's Cancelled is no second failure
+
+
+def test_a_job_ignoring_its_stop_still_ends_the_registration(
+  start: Start, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+  # Call 18: each stuck call keeps its pool thread, but its deadline still counts.
+  release = threading.Event()
+
+  class Deaf:
+    """Every match is stuck until the test ends, whatever its stop says."""
+
+    def __init__(self, probe: Template, *, cancel: Cancel | None = None) -> None:
+      self.inner = Matcher(probe, cancel=cancel)
+
+    def match(self, candidate: Template, *, cancel: Cancel | None = None) -> float:
+      release.wait(WAIT)
+      return 0.0
+
+  monkeypatch.setattr(afis_scoring, "Matcher", Deaf)
+  session, rec = start([finger(2, "0b")], failure_limit=3, deadline=LIMIT)  # 4 threads: each retry finds a free one
+  try:
+    session.add(0, b"p0", image("0a"))
+    rec.wait(lambda: rec.failed == 1)
+    time.sleep(3 * LIMIT)  # a further deadline would have fired by now
+    assert (rec.failed, rec.delivered) == (1, [])
+    assert len(records(caplog, STOPPED)) == 3  # noqa: PLR2004
+  finally:
+    release.set()  # so the stuck pool threads end
+
+
+def test_a_stopped_runs_late_answer_is_ignored(
+  start: Start, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+  calls = [0]
+
+  class Late:
+    """The first match is stuck until its stop, then answers anyway; no call takes the stop, so its run ends with an answer."""
+
+    def __init__(self, probe: Template, *, cancel: Cancel | None = None) -> None:
+      self.inner = Matcher(probe)
+
+    def match(self, candidate: Template, *, cancel: Cancel | None = None) -> float:
+      calls[0] += 1
+      if calls[0] == 1 and stall(cancel):
+        return 99.0
+      return self.inner.match(candidate)
+
+  monkeypatch.setattr(afis_scoring, "Matcher", Late)
+  x = finger(2, "0b")
+  session, rec = start([x], threads=1, failure_limit=2, deadline=LIMIT)  # as the first deadline test's
+  session.add(0, b"p0", image("0a"))
+  rec.wait(lambda: len(rec.delivered) == 1)
+  real = max(Matcher(template("0a")).match(template("0b")), Matcher(template("0b")).match(template("0a")))
+  assert rec.delivered[0].vs_prints == {x.print_id: (real,)}  # the retry's, never the stopped run's 99
+  assert rec.failed == 0
+  assert len(records(caplog, STOPPED)) == 1
+  assert records(caplog, FAILED) == []
+
+
+def test_a_press_whose_reading_runs_out_of_time_has_no_template(
+  start: Start, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+  stuck = image("1a")
+
+  class StuckReading:
+    """Reading `stuck` is stuck until its stop, then raises as SourceAFIS does; every other is the real one."""
+
+    @staticmethod
+    def from_image(pixels: bytes, width: int, height: int, dpi: float, *, cancel: Cancel | None = None) -> Template:
+      if pixels == stuck.data and stall(cancel):
+        raise Cancelled
+      return Template.from_image(pixels, width, height, dpi, cancel=cancel)
+
+  monkeypatch.setattr(afis_scoring, "Template", StuckReading)
+  x = finger(2, "0b")
+  session, rec = start([x], read_limit=0.3)  # a real reading takes ~35 ms
+  session.add(0, b"p0", stuck)
+  session.add(1, b"p1", image("0a"))
+  rec.wait(lambda: len(rec.delivered) == 2)  # noqa: PLR2004
+  first, second = rec.delivered
+  assert (first.detail_points, first.vs_prints, first.payload.template) == (0, {}, None)
+  assert math.isnan(first.off_centre)
+  assert second.vs_prints[x.print_id][0] >= BAR  # the session goes on
+  [warning] = [r for r in caplog.records if r.getMessage() == "Registration press 0 has no SourceAFIS template (Cancelled)"]
+  assert (warning.levelno, warning.exc_info) == (logging.WARNING, None)
+
+
 def test_close_stops_delivery(start: Start, monkeypatch: pytest.MonkeyPatch) -> None:
   running, release = threading.Event(), threading.Event()
 
   class Held:
-    def __init__(self, probe: Template) -> None:
-      self.inner = Matcher(probe)
+    def __init__(self, probe: Template, *, cancel: Cancel | None = None) -> None:
+      self.inner = Matcher(probe, cancel=cancel)
 
-    def match(self, candidate: Template) -> float:
+    def match(self, candidate: Template, *, cancel: Cancel | None = None) -> float:
       running.set()
       release.wait(WAIT)
-      return self.inner.match(candidate)
+      return self.inner.match(candidate, cancel=cancel)
 
   monkeypatch.setattr(afis_scoring, "Matcher", Held)
   session, rec = start([finger(2, "0b")])
@@ -324,9 +469,9 @@ def test_logs_each_press_timing(start: Start, monkeypatch: pytest.MonkeyPatch, c
   # The D17 measure runs from the start of `add`, extraction included; its counts are of scores, never of data.
   class SlowExtraction:
     @staticmethod
-    def from_image(pixels: bytes, width: int, height: int, dpi: float) -> Template:
+    def from_image(pixels: bytes, width: int, height: int, dpi: float, *, cancel: Cancel | None = None) -> Template:
       time.sleep(0.2)
-      return Template.from_image(pixels, width, height, dpi)
+      return Template.from_image(pixels, width, height, dpi, cancel=cancel)
 
   monkeypatch.setattr(afis_scoring, "Template", SlowExtraction)
   caplog.set_level(logging.INFO, logger=afis_scoring.__name__)

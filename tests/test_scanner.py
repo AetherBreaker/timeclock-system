@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 
 # Third party imports
 import pytest
+from timeclock_afis import Cancelled
 from timeclock_schema.enums import Finger, FingerprintMatcher, MatcherName, ScanResult
 from timeclock_schema.models import Settings
 from timeclock_schema.print_rules import Bars, OtherPrint, OtherRef, Press, off_centre
@@ -53,7 +54,7 @@ if TYPE_CHECKING:
   from collections.abc import Callable, Iterator, Mapping, Sequence
 
   # Third party imports
-  from timeclock_afis import Template
+  from timeclock_afis import Cancel, Template
 
   # First party imports
   from timeclock_system.matching import Minutiae
@@ -256,7 +257,8 @@ class FakeMatching:
 class FakeAfisScorer:
   """SourceAFIS's scoring, scripted: every gallery print gets its score in `scores` (else 0.0); None scores nothing.
 
-  Each call's image is recorded in `images`. While `gate` is clear a call blocks on it (the fixture sets it at teardown).
+  Each call's image is recorded in `images`. While `gate` is clear a call blocks on it (the fixture sets it at teardown),
+  or until its stop, then raises `Cancelled` as SourceAFIS does.
   """
 
   def __init__(self, scores: Mapping[UUID, float] | None = None) -> None:
@@ -267,9 +269,11 @@ class FakeAfisScorer:
     self.gate = threading.Event()
     self.gate.set()
 
-  def score(self, image: ScanImage, gallery: Sequence[AfisGalleryPrint]) -> dict[UUID, float] | None:
+  def score(self, image: ScanImage, gallery: Sequence[AfisGalleryPrint], cancel: Cancel) -> dict[UUID, float] | None:
     self.images.append(image)
-    self.gate.wait()
+    while not self.gate.wait(0.01):
+      if cancel.cancelled:
+        raise Cancelled
     if self.error is not None:
       raise self.error
     return None if self.fail else {p.print_id: self.scores.get(p.print_id, 0.0) for p in gallery}
@@ -792,6 +796,20 @@ def test_scans_loaded_with_the_days_and_filtered_to_other_covered_fingers(
   assert gallery_of(h.event()).others == (B_REF,)
   assert loads == [9]
   assert made == [(AFIS_GALLERY[1:], (kept,))]
+
+
+def test_registration_session_gets_the_read_limit(make: Callable[..., Harness], monkeypatch: pytest.MonkeyPatch) -> None:
+  limits: list[object] = []
+  real = scanner_module.AfisScoringSession
+
+  def spy(*args: Any, **kwargs: Any) -> AfisScoringSession:
+    limits.append(kwargs.get("read_limit"))
+    return real(*args, **kwargs)
+
+  monkeypatch.setattr(scanner_module, "AfisScoringSession", spy)
+  h = make(FakeReader(), ScannerTimings(afis_limit=0.25), registrant=2, matcher=FingerprintMatcher.SOURCEAFIS)
+  gallery_of(h.event())
+  assert limits == [0.25]
 
 
 def test_a_matcher_flip_mid_registration_applies_next_session(make: Callable[..., Harness]) -> None:
@@ -1371,6 +1389,26 @@ def test_afis_failure_under_sourceafis_counts_as_not_accepting(
     assert (no_match(event).scan, scan.result, scan.decided_by) == (scan, ScanResult.NO_MATCH, None)
   else:
     assert (matched(event, print_id).scan, scan.decided_by) == (scan, MatcherName.OLD)
+  assert h.hooked.empty()
+
+
+def test_a_punch_past_the_afis_limit_has_no_answer(make: Callable[..., Harness], caplog: pytest.LogCaptureFixture) -> None:
+  # D20: stopped at the limit, SourceAFIS has no answer, so A (covered) isn't rescued by the old matcher's match.
+  scorer = FakeAfisScorer({A: 99.0})
+  scorer.gate.clear()  # stuck until its stop
+  h = make(FakeReader([HIT_A]), ScannerTimings(afis_limit=0.05), matcher=FingerprintMatcher.SOURCEAFIS, afis=scorer)
+  scan = scan_of(no_match(h.event()))
+  assert scan.afis is not None
+  assert (scan.result, scan.decided_by, scan.afis.result, scan.afis.best, scan.afis.scores) == (
+    ScanResult.NO_MATCH,
+    None,
+    None,
+    None,
+    (),
+  )
+  [warning] = [r for r in caplog.records if r.name == "timeclock_system.scanner" and r.levelno >= logging.WARNING]
+  assert warning.getMessage() == f"SourceAFIS ran past 0.05 s on fingerprint scan {scan.scan_id} and was stopped; it has no answer"
+  assert (warning.levelno, warning.exc_info) == (logging.WARNING, None)
   assert h.hooked.empty()
 
 

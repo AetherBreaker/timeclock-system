@@ -2,16 +2,26 @@
 
 # Standard library imports
 import gzip
+import time
 from pathlib import Path
 from uuid import UUID, uuid4
 
 # Third party imports
 import pytest
-from timeclock_afis import Template
+from timeclock_afis import Cancel, Cancelled, Template
 from timeclock_schema.enums import Finger, FingerprintMatcher, MatcherName, ScanResult
 
 # First party imports
-from timeclock_system.afis import SCAN_DPI, AfisAnswer, AfisGalleryPrint, AfisScored, ScanImage, SourceAfisScorer, decide_afis
+from timeclock_system.afis import (
+  SCAN_DPI,
+  AfisAnswer,
+  AfisGalleryPrint,
+  AfisScored,
+  ScanImage,
+  SourceAfisScorer,
+  decide_afis,
+  time_limit,
+)
 from timeclock_system.scanner import ScanReport, ScoredPrint, choose
 
 FIXTURES = Path(__file__).parent / "fixtures" / "afis"
@@ -145,15 +155,43 @@ def test_a_print_scores_its_own_image() -> None:
   pixels = ridges("ridges-2a")
   templates = tuple(Template.from_image(p, WIDTH, HEIGHT, SCAN_DPI) for p in (ridges("ridges-0a"), pixels))
   own = AfisGalleryPrint(A, 1, Finger.LEFT_INDEX, templates)
-  scores = SourceAfisScorer().score(ScanImage(pixels, WIDTH, HEIGHT), [own])
+  scores = SourceAfisScorer().score(ScanImage(pixels, WIDTH, HEIGHT), [own], Cancel())
   assert scores is not None
   assert scores[A] >= 40  # noqa: PLR2004  # the best of the print's templates: its own
 
 
 def test_a_blank_image_scores_zero() -> None:
   gallery = [AfisGalleryPrint(A, 1, Finger.LEFT_INDEX, (Template.from_image(ridges("ridges-2a"), WIDTH, HEIGHT, SCAN_DPI),))]
-  assert SourceAfisScorer().score(ScanImage(bytes(WIDTH * HEIGHT), WIDTH, HEIGHT), gallery) == {A: 0.0}
+  assert SourceAfisScorer().score(ScanImage(bytes(WIDTH * HEIGHT), WIDTH, HEIGHT), gallery, Cancel()) == {A: 0.0}
 
 
 def test_a_wrong_pixel_count_gives_no_scores() -> None:
-  assert SourceAfisScorer().score(ScanImage(b"pixels", 2, 2), GALLERY) is None
+  assert SourceAfisScorer().score(ScanImage(b"pixels", 2, 2), GALLERY, Cancel()) is None
+
+
+def test_source_afis_scorer_stops_on_a_set_cancel() -> None:
+  # Not an unreadable image: the caller's time limit, so it propagates.
+  cancel = Cancel()
+  cancel.cancel()
+  with pytest.raises(Cancelled):
+    SourceAfisScorer().score(ScanImage(ridges("ridges-2a"), WIDTH, HEIGHT), GALLERY, cancel)
+
+
+# -- time_limit -----------------------------------------------------------------------------------------------------
+
+
+def test_time_limit_sets_its_cancel_after_the_limit() -> None:
+  with time_limit(0.05) as cancel:
+    time.sleep(0.2)
+    assert cancel.cancelled
+
+
+def test_time_limit_clears_its_timer_on_exit() -> None:
+  # However the block ends: by its end or by an exception.
+  with time_limit(0.1) as left:
+    pass
+  with pytest.raises(ValueError, match="boom"), time_limit(0.1) as raised:
+    raise ValueError("boom")
+  time.sleep(0.2)
+  assert not left.cancelled
+  assert not raised.cancelled
