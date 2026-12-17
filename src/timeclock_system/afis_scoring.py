@@ -17,12 +17,12 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final, Literal, cast
 
 # Third party imports
-from timeclock_afis import Matcher, Template
+from timeclock_afis import Cancel, Matcher, Template
 from timeclock_schema.print_rules import OtherPrint, Press, off_centre
 
 # First party imports
-from timeclock_system.afis import SCAN_DPI
-from timeclock_system.matching import FAILURE_LIMIT, PressData
+from timeclock_system.afis import AFIS_CALL_LIMIT_SECS, SCAN_DPI, time_limit
+from timeclock_system.matching import FAILURE_LIMIT, JOB_DEADLINE_SECS, PressData
 
 if TYPE_CHECKING:
   # Standard library imports
@@ -54,6 +54,14 @@ class _Job:
 
 
 @dataclass(eq=False)
+class _Run:
+  """One run of a job, each retry its own: its stop flag, set only at its deadline."""
+
+  cancel: Cancel = field(default_factory=Cancel)
+  settled: bool = False  # under _lock: by its end or its deadline, whichever comes first; the other then does nothing
+
+
+@dataclass(eq=False)
 class _Pending:
   """A press not yet delivered."""
 
@@ -75,9 +83,13 @@ class AfisScoringSession:
 
   `others` are every covered print but the registrant's; `scans` are confirmed scans of those fingers only. Like
   `ScoringSession`'s, `deliver` gets each scored `Press` in capture order and `fail` is called once at `failure_limit`
-  failures, both under the session's lock: from a pool thread, or from `add`'s caller for a press with no template.
-  After `close`, or after `fail`, neither is called again. A failed job is retried; SourceAFIS can't be cancelled, so a
-  job has no deadline.
+  failures, both under the session's lock: from a pool thread or a deadline's timer, or from `add`'s caller for a press
+  with no template. After `close`, or after `fail`, neither is called again.
+
+  A failed job is retried. A run of a job not back within `deadline` is stopped through its `Cancel`, counted as a
+  failure and retried (D20, the old matcher's rule without its grace): a stuck call keeps its pool thread, so with no
+  fewer `threads` than `failure_limit` each retry finds one, and a registration whose calls ignore their stop still ends.
+  A press's reading stops after `read_limit`. `close` stops no running call: the limits are a hang guard only.
   """
 
   def __init__(
@@ -90,6 +102,8 @@ class AfisScoringSession:
     *,
     threads: int = AFIS_THREADS,
     failure_limit: int = FAILURE_LIMIT,
+    deadline: float = JOB_DEADLINE_SECS,
+    read_limit: float = AFIS_CALL_LIMIT_SECS,
   ) -> None:
     """Prepare the session; no thread starts until a press has jobs."""
     self._others = tuple(others)
@@ -100,6 +114,8 @@ class AfisScoringSession:
     self._fail = fail
     self._threads = max(1, threads)
     self._limit = failure_limit
+    self._deadline = deadline
+    self._read_limit = read_limit
     self._lock = threading.Lock()
     # Guarded by _lock:
     self._pool: ThreadPoolExecutor | None = None
@@ -123,11 +139,13 @@ class AfisScoringSession:
     template = matcher = None
     if image is not None:
       try:
-        template = Template.from_image(image.data, image.width, image.height, SCAN_DPI)
-        matcher = Matcher(template)
+        with time_limit(self._read_limit) as cancel:
+          template = Template.from_image(image.data, image.width, image.height, SCAN_DPI, cancel=cancel)
+          matcher = Matcher(template, cancel=cancel)
       except KeyboardInterrupt, SystemExit:
         raise
-      except BaseException as e:  # noqa: BLE001  # a ValueError for a bad size; pyo3's PanicException is a BaseException
+      # A ValueError for a bad size, Cancelled past `read_limit`; pyo3's PanicException is a BaseException.
+      except BaseException as e:  # noqa: BLE001
         LOGGER.warning("Registration press %d has no SourceAFIS template (%s)", press_id, type(e).__name__)
         template = matcher = None
     points = [] if template is None else template.minutiae
@@ -176,37 +194,59 @@ class AfisScoringSession:
 
   def _run(self, job: _Job) -> None:
     # A pool thread: scored outside _lock, recorded and delivered under it. A scoring failure is handled here: in the
-    # pool's future no one would see it.
+    # pool's future no one would see it. A run its deadline dropped ends as nothing: the deadline counted it.
+    run = _Run()
+    timer = threading.Timer(self._deadline, self._on_deadline, args=(job, run))
+    timer.daemon = True
+    timer.start()
+    failure: str | None = None  # the error's type only (R15), and no traceback kept alive with the job
     try:
-      result = self._score(job)
+      result = self._score(job, run.cancel)
     except KeyboardInterrupt, SystemExit:
       raise
     except BaseException as e:  # noqa: BLE001  # every failure counts toward the limit; pyo3's PanicException is a BaseException
-      with self._lock:
-        if self._closed:
-          return
-        # R15: the error's type only, never its message's arguments.
-        LOGGER.warning("Registration SourceAFIS scoring failed (%s, %s job), retrying", type(e).__name__, job.kind)
-        self._failures += 1
-        if self._failures < self._limit:
-          self._submit(job)
-          return
-        LOGGER.warning("Registration SourceAFIS scoring failed %d times; the registration ends", self._failures)
-        self._close_locked()
-        self._fail()
-      return
+      result, failure = None, type(e).__name__
+    finally:
+      timer.cancel()
     with self._lock:
-      if not self._closed:
+      if self._closed or run.settled:
+        return
+      run.settled = True
+      if failure is None:
         self._record(job, result)
         self._deliver_ready()
+        return
+      LOGGER.warning("Registration SourceAFIS scoring failed (%s, %s job), retrying", failure, job.kind)
+      self._count_failure(job)
+
+  def _on_deadline(self, job: _Job, run: _Run) -> None:
+    # The run's timer thread, so an error here reaches threading.excepthook. `ScoringSession._on_deadline`'s rule.
+    with self._lock:
+      if self._closed or run.settled:
+        return
+      run.settled = True
+      run.cancel.cancel()
+      LOGGER.warning("Registration SourceAFIS scoring: a %s job ran past %g s and was stopped", job.kind, self._deadline)
+      self._count_failure(job)
+
+  def _count_failure(self, job: _Job) -> None:
+    # Under _lock, open: retried below the limit; at it the session closes and `fail` is called, once.
+    self._failures += 1
+    if self._failures < self._limit:
+      self._submit(job)
+      return
+    LOGGER.warning("Registration SourceAFIS scoring failed %d times; the registration ends", self._failures)
+    self._close_locked()
+    self._fail()
 
   @staticmethod
-  def _score(job: _Job) -> object:
+  def _score(job: _Job, cancel: Cancel) -> object:
     if job.kind == "agreement":
       [p] = job.prints
       ts, n = p.templates, range(len(p.templates))
       # Each template's Matcher in turn, never all of them at once, scores the others; the diagonal is ignored.
-      one_way = [[0.0 if i == j else m.match(ts[j]) for j in n] for i, m in enumerate(map(Matcher, ts))]
+      matchers = (Matcher(t, cancel=cancel) for t in ts)
+      one_way = [[0.0 if i == j else m.match(ts[j], cancel=cancel) for j in n] for i, m in enumerate(matchers)]
       agreement = tuple(tuple(max(one_way[i][j], one_way[j][i]) for j in n) for i in n)
       measures = tuple((len(t.minutiae), off_centre(t.minutiae, t.width, t.height)) for t in ts)
       return OtherPrint(p.print_id, p.employee_id, p.finger, measures, agreement)
@@ -214,13 +254,18 @@ class AfisScoringSession:
     assert press is not None and matcher is not None  # every press job has them
     match job.kind:
       case "session":
-        return {i: max(matcher.match(t), m.match(press)) for i, t, m in job.earlier}
+        return {i: max(matcher.match(t, cancel=cancel), m.match(press, cancel=cancel)) for i, t, m in job.earlier}
       case "prints":
-        return {p.print_id: tuple(max(matcher.match(t), Matcher(t).match(press)) for t in p.templates) for p in job.prints}
+        return {
+          p.print_id: tuple(
+            max(matcher.match(t, cancel=cancel), Matcher(t, cancel=cancel).match(press, cancel=cancel)) for t in p.templates
+          )
+          for p in job.prints
+        }
       case "scans":
         best: dict[UUID, float] = {}
         for s in job.scans:
-          score = max(matcher.match(s.template), Matcher(s.template).match(press))
+          score = max(matcher.match(s.template, cancel=cancel), Matcher(s.template, cancel=cancel).match(press, cancel=cancel))
           best[s.fingerprint_id] = max(score, best.get(s.fingerprint_id, score))
         return best
 

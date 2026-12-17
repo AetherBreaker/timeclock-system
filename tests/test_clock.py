@@ -3,6 +3,7 @@
 # Standard library imports
 import dataclasses
 import gzip
+import logging
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -15,7 +16,7 @@ from zoneinfo import ZoneInfo
 import bcrypt
 import pytest
 from pydantic import BaseModel, SecretBytes, SecretStr
-from timeclock_afis import Matcher, Template
+from timeclock_afis import Cancel, Cancelled, Matcher, Template
 from timeclock_schema import rules as schema_rules
 from timeclock_schema.enums import (
   AfisPrintSource,
@@ -477,11 +478,11 @@ async def test_registration_survives_a_sourceafis_failure(env: Env, monkeypatch:
   real = Template.from_image
   calls: list[int] = []
 
-  def flaky(pixels: bytes, width: int, height: int, dpi: float = 500.0) -> Template:
+  def flaky(pixels: bytes, width: int, height: int, dpi: float = 500.0, *, cancel: Cancel | None = None) -> Template:
     calls.append(1)
     if len(calls) == 2:  # noqa: PLR2004
       raise _Panic
-    return real(pixels, width, height, dpi)
+    return real(pixels, width, height, dpi, cancel=cancel)
 
   monkeypatch.setattr("timeclock_system.clock.Template.from_image", flaky)
   presses = [PressData(b"p", image) for image in images]
@@ -495,6 +496,31 @@ async def test_registration_survives_a_sourceafis_failure(env: Env, monkeypatch:
   g = await env.clock.register_fingerprint(1, b"tmpl2", Finger.RIGHT_THUMB, presses=presses)
   assert g.id in {fp.id for fp, _ in env.store.unsynced_fingerprints()}  # ordered by id, so not necessarily last
   assert [x.fingerprint_id for x in env.store.afis_prints()] == [f.id]
+
+
+async def test_a_press_reading_out_of_time_is_dropped_from_the_version(
+  env: Env, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+  images = [ridge_image("ridges-0a"), ridge_image("ridges-1a"), ridge_image("ridges-2a")]
+  real = Template.from_image
+  stops: list[Cancel | None] = []
+
+  def stopped(pixels: bytes, width: int, height: int, dpi: float = 500.0, *, cancel: Cancel | None = None) -> Template:
+    stops.append(cancel)
+    if pixels == images[1].data:  # as its time limit would stop it
+      raise Cancelled
+    return real(pixels, width, height, dpi, cancel=cancel)
+
+  monkeypatch.setattr("timeclock_system.clock.Template.from_image", stopped)
+  f = await env.clock.register_fingerprint(1, b"tmpl", Finger.LEFT_INDEX, presses=[PressData(b"p", image) for image in images])
+  assert env.store.unsynced_fingerprints() == [(f, None)]
+  [v] = env.store.afis_prints()
+  assert [i.image.get_secret_value() for i in env.store.afis_print_images(v.id)] == [images[0].data, images[2].data]
+  assert len(v.templates) == 2  # noqa: PLR2004
+  assert len(stops) == 3 and all(isinstance(c, Cancel) for c in stops)  # noqa: PLR2004  # each read has its own limit
+  assert len({id(c) for c in stops}) == 3  # noqa: PLR2004
+  [warning] = [r for r in caplog.records if r.name == "timeclock_system.clock" and r.levelno >= logging.WARNING]
+  assert (warning.levelno, warning.exc_info) == (logging.WARNING, None)
 
 
 async def test_registration_without_images_builds_none(env: Env) -> None:

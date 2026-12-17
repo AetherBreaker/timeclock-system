@@ -19,7 +19,7 @@ from uuid import uuid4
 # Third party imports
 import bcrypt
 from pydantic import SecretBytes, SecretStr
-from timeclock_afis import Template
+from timeclock_afis import Cancelled, Template
 from timeclock_schema.enums import (
   AfisPrintSource,
   BypassReason,
@@ -50,7 +50,7 @@ from timeclock_schema.rules import RuleContext, RuleValidationError, ValidatedRu
 from timeclock_schema.shifts import EmployeeState, apply_corrections, build_timeline, total_hours, week_bounds
 
 # First party imports
-from timeclock_system.afis import SCAN_DPI, AfisGalleryPrint, AfisScan, ScanImage
+from timeclock_system.afis import AFIS_CALL_LIMIT_SECS, SCAN_DPI, AfisGalleryPrint, AfisScan, ScanImage, time_limit
 from timeclock_system.hours import applicable_hours
 from timeclock_system.matching import GalleryPrint
 from timeclock_system.store import AFIS_GRACE
@@ -692,15 +692,24 @@ class Clock:
     change = self._fingerprint_change(employee_id, finger, action, approval, now)
 
     def store() -> None:
-      # Extraction is CPU work, so it shares this thread; a failure drops that press (an unusable image) from the version.
+      # Extraction is CPU work, so it shares this thread; a failure drops that press (an unusable image) from the version,
+      # as does running out of time (D20), an expected stop logged without a traceback.
       built: list[tuple[ScanImage | None, Template]] = []
       for press in presses:
         template, image = press.template, press.image
         if template is None and image is not None:
           try:
-            template = Template.from_image(image.data, image.width, image.height, SCAN_DPI)
+            with time_limit(AFIS_CALL_LIMIT_SECS) as cancel:
+              template = Template.from_image(image.data, image.width, image.height, SCAN_DPI, cancel=cancel)
           except KeyboardInterrupt, SystemExit:
             raise
+          except Cancelled:
+            logger.warning(
+              "a press image's SourceAFIS reading ran past %g s and was stopped (%dx%d)",
+              AFIS_CALL_LIMIT_SECS,
+              image.width,
+              image.height,
+            )
           except BaseException:  # SourceAFIS may never cost the old print its save; pyo3's PanicException is a BaseException
             logger.exception("a press image can't make a SourceAFIS template (%dx%d)", image.width, image.height)  # never the bytes
         if template is not None:

@@ -21,11 +21,12 @@ from uuid import UUID, uuid4
 
 # Third party imports
 from aeth_ext.errors import alert
+from timeclock_afis import Cancelled
 from timeclock_schema.enums import Finger, FingerprintMatcher, MatcherName, ScanResult  # dataclass annotations, evaluated at runtime
 from timeclock_schema.print_rules import Bars, OtherRef, Press
 
 # First party imports
-from timeclock_system.afis import AfisAnswer, AfisGalleryPrint, ScanImage, decide_afis
+from timeclock_system.afis import AFIS_CALL_LIMIT_SECS, AfisAnswer, AfisGalleryPrint, ScanImage, decide_afis, time_limit
 from timeclock_system.afis_scoring import AfisScoringSession
 from timeclock_system.matching import FAILURE_LIMIT, CancelToken, GalleryPrint, PressData, ScoringSession
 
@@ -282,6 +283,7 @@ class ScannerTimings:
   finger_off_pause: float = 1.0  # only after a call cut short with the finger down; see _ready_once
   failure_limit: float = 180.0  # a ReaderFailure streak this long is fatal
   enroll_idle_timeout: float = 30.0  # a registration's press timeout; it doesn't run while a press's results are out
+  afis_limit: float = AFIS_CALL_LIMIT_SECS  # a punch's SourceAFIS reading and scoring, and a registration press's reading
 
 
 def _decide(capture: Capture, gallery: Sequence[GalleryPrint], margin: int, min_score: int) -> Matched | NoMatch:
@@ -658,7 +660,7 @@ class Scanner:
     # Under `old` the old decision is posted and SourceAFIS handed to the afis worker, so neither its time nor a hang holds
     # the reader: the flip back to `old` must escape a SourceAFIS in trouble. A scan arriving while the worker is busy isn't
     # scored; its no-result answer is posted at once so its row isn't held for the grace. No image: nothing to answer for.
-    # Otherwise the decision waits for SourceAFIS inline (no time limit), as it decides.
+    # Otherwise the decision waits for SourceAFIS inline (up to `afis_limit`), as it decides.
     # The rules are read now, not at the call's start, so a flip (back to `old` in trouble) applies to the very next scan;
     # the galleries stay the call's, as the ones its scores came from.
     with self._lock:
@@ -707,12 +709,18 @@ class Scanner:
   def _afis_answer(self, scan_id: UUID, image: ScanImage, afis: Sequence[AfisGalleryPrint], rules: MatchRules) -> AfisAnswer:
     # Timed from extraction through scoring, in whole milliseconds. A SourceAFIS failure is an answer with no result, as an
     # unreadable image is: it must never end the scanner thread or the afis worker. BaseException, since pyo3's PanicException
-    # derives from it.
+    # derives from it. A call stopped at `afis_limit` (D20) is such a failure too, though an expected one: no traceback.
     start = self._monotonic()
     try:
-      scores = self._afis.score(image, afis)
+      with time_limit(self._timings.afis_limit) as cancel:
+        scores = self._afis.score(image, afis, cancel)
     except KeyboardInterrupt, SystemExit:
       raise
+    except Cancelled:
+      LOGGER.warning(
+        "SourceAFIS ran past %g s on fingerprint scan %s and was stopped; it has no answer", self._timings.afis_limit, scan_id
+      )
+      scores = None
     except BaseException:
       LOGGER.exception("SourceAFIS failed on fingerprint scan %s; it has no answer", scan_id)
       scores = None
@@ -812,7 +820,7 @@ class Scanner:
       others = tuple(p for p in afis if p.employee_id != registrant)
       covered = {p.print_id for p in others}
       scans = [s for s in self._scans(days) if s.fingerprint_id in covered]
-      scoring = AfisScoringSession(others, scans, bars, deliver, fail)
+      scoring = AfisScoringSession(others, scans, bars, deliver, fail, read_limit=self._timings.afis_limit)
     with self._lock:
       if self._stopping or self._mode_changes != mode_changes or self._merge is not None:
         return
