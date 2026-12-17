@@ -11,7 +11,7 @@ import math
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 # Third party imports
@@ -248,7 +248,7 @@ def test_session_scores_are_the_higher_direction(start: Start, monkeypatch: pyte
 
 def test_prints_scored_per_template(start: Start) -> None:
   x, y = finger(2, "0b", "1a"), finger(3, "2a")
-  session, rec = start([x, y], threads=2)
+  session, rec = start([x, y], threads=2, failure_limit=2)
   session.add(0, b"p0", image("0a"))
   session.add(1, b"p1", image("0b"))
   rec.wait(lambda: len(rec.delivered) == 2)  # noqa: PLR2004
@@ -266,7 +266,7 @@ def test_prints_scored_per_template(start: Start) -> None:
 def test_scans_scored_best_per_finger(start: Start) -> None:
   x, y, z = finger(2, "1a"), finger(3, "1a"), finger(4, "1a")
   # Two threads: x's scans fall in different chunks, so its best is taken across them.
-  session, rec = start([x, y, z], [scan(x, "1a"), scan(x, "0b"), scan(y, "2a")], threads=2)
+  session, rec = start([x, y, z], [scan(x, "1a"), scan(x, "0b"), scan(y, "2a")], threads=2, failure_limit=2)
   session.add(0, b"p0", image("0a"))
   rec.wait(lambda: len(rec.delivered) == 1)
   [press] = rec.delivered
@@ -325,13 +325,36 @@ def test_a_failing_job_is_retried_then_fails_the_session_once(
   assert (rec.failed, rec.delivered, attempts[0]) == (1, [], FAILURE_LIMIT)
 
 
+def test_fewer_threads_than_the_failure_limit_are_refused() -> None:
+  rec = Recorder()
+  with pytest.raises(ValueError, match="a queued retry may never start"):
+    AfisScoringSession((), (), BARS, rec.deliver, rec.fail, threads=FAILURE_LIMIT - 1)
+
+
+def first_run_ended(monkeypatch: pytest.MonkeyPatch, kind: str) -> threading.Event:
+  """Set once the first run of a `kind` job has ended, its outcome handled.
+
+  A retry that waits on it starts after that end, as it would on one thread, so the test sees what the end does; a limit
+  of 2 needs two threads.
+  """
+  ended, real = threading.Event(), AfisScoringSession.__dict__["_run"]
+
+  def run(self: AfisScoringSession, job: Any) -> None:
+    real(self, job)
+    if job.kind == kind:
+      ended.set()
+
+  monkeypatch.setattr(AfisScoringSession, "_run", run)
+  return ended
+
+
 def test_a_job_past_its_deadline_is_stopped_and_retried(
   start: Start, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-  calls = [0]
+  ended, calls = first_run_ended(monkeypatch, "prints"), [0]
 
   class Stuck:
-    """The first match is stuck until its stop, then raises as SourceAFIS does; every other is the real one."""
+    """The first match is stuck until its stop, then raises as SourceAFIS does; a retry's are real, after that run's end."""
 
     def __init__(self, probe: Template, *, cancel: Cancel | None = None) -> None:
       self.inner = Matcher(probe, cancel=cancel)
@@ -340,13 +363,13 @@ def test_a_job_past_its_deadline_is_stopped_and_retried(
       calls[0] += 1
       if calls[0] == 1 and stall(cancel):
         raise Cancelled
+      assert ended.wait(WAIT)
       return self.inner.match(candidate, cancel=cancel)
 
   monkeypatch.setattr(afis_scoring, "Matcher", Stuck)
   x = finger(2, "0b")
-  # One thread: the stopped run ends before its retry starts, so the test sees what its end does. A limit of 2: a second
-  # failure counted for the one stop would end the registration.
-  session, rec = start([x], threads=1, failure_limit=2, deadline=LIMIT)
+  # A limit of 2: a second failure counted for the one stop would end the registration.
+  session, rec = start([x], threads=2, failure_limit=2, deadline=LIMIT)
   session.add(0, b"p0", image("0a"))
   rec.wait(lambda: len(rec.delivered) == 1)
   assert rec.delivered[0].vs_prints[x.print_id][0] >= BAR  # the retry's real score
@@ -414,10 +437,13 @@ def test_a_job_ignoring_its_stop_still_ends_the_registration(
 def test_a_stopped_runs_late_answer_is_ignored(
   start: Start, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-  calls = [0]
+  ended, calls = first_run_ended(monkeypatch, "prints"), [0]
 
   class Late:
-    """The first match is stuck until its stop, then answers anyway; no call takes the stop, so its run ends with an answer."""
+    """The first match is stuck until its stop, then answers anyway; no call takes the stop, so its run ends with an answer.
+
+    The rest of that run's are real at once (its stop is set); a retry's are real after that run's end.
+    """
 
     def __init__(self, probe: Template, *, cancel: Cancel | None = None) -> None:
       self.inner = Matcher(probe)
@@ -426,11 +452,13 @@ def test_a_stopped_runs_late_answer_is_ignored(
       calls[0] += 1
       if calls[0] == 1 and stall(cancel):
         return 99.0
+      if cancel is not None and not cancel.cancelled:
+        assert ended.wait(WAIT)
       return self.inner.match(candidate)
 
   monkeypatch.setattr(afis_scoring, "Matcher", Late)
   x = finger(2, "0b")
-  session, rec = start([x], threads=1, failure_limit=2, deadline=LIMIT)  # as the first deadline test's
+  session, rec = start([x], threads=2, failure_limit=2, deadline=LIMIT)  # as the first deadline test's
   session.add(0, b"p0", image("0a"))
   rec.wait(lambda: len(rec.delivered) == 1)
   real = max(Matcher(template("0a")).match(template("0b")), Matcher(template("0b")).match(template("0a")))

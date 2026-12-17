@@ -106,7 +106,13 @@ class AfisScoringSession:
     deadline: float = JOB_DEADLINE_SECS,
     read_limit: float = AFIS_CALL_LIMIT_SECS,
   ) -> None:
-    """Prepare the session; no thread starts until a press has jobs."""
+    """Prepare the session; no thread starts until a press has jobs.
+
+    Raises:
+      ValueError: `threads` is fewer than `failure_limit`, which the class docstring says a retry needs.
+    """
+    if threads < failure_limit:
+      raise ValueError(f"{threads} threads for a failure limit of {failure_limit}: a queued retry may never start")
     self._others = tuple(others)
     self._by_id = {p.print_id: p for p in self._others}
     self._scans = tuple(scans)
