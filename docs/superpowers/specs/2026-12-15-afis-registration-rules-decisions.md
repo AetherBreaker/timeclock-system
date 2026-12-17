@@ -58,6 +58,12 @@ decisions come first, then Claude's own calls, which the owner can overturn whil
 19. **Refinement is a targeted tool** (2026-12-16), mostly for resolving problem cases. A run works only on the fingers
     it is pointed at. It never defaults to everyone, and never runs on everyone regardless of whether their print is
     fine.
+20. **A hang guard on the clock's SourceAFIS calls** (2026-12-17), and only that: Cancel and closing a registration
+    don't stop running work. timeclock-afis gains a stop flag that `Template.from_image`, `Matcher(...)` and
+    `Matcher.match` check inside their loops. Registration's scoring jobs get the old matcher's time limit: a job not
+    back in 15 s is stopped, counts as a failure and is retried, and 3 failures end the registration. A punch's reading
+    and scoring, and a registration press's reading, stop after 5 s; a punch that runs out of time is treated like a
+    press SourceAFIS couldn't read.
 
 ## Claude's calls (proposed, not yet approved)
 
@@ -88,6 +94,10 @@ decisions come first, then Claude's own calls, which the owner can overturn whil
     reading `afis_refine_weekly`; a later migration drops the column once no clock reads it.
 16. The resemblance window setting (18) is `afis_resemblance_days`, default 28. 0 turns the scan check off; the log
     keeps 28 days, so more counts as 28. It applies on the clock and in refinement alike (10).
+17. Under 20, the registration save's own reading of presses (under `old`, presses are read when the version is saved)
+    gets the same 5 s limit; a press that runs out of time is dropped from the version, as an unreadable one is.
+18. Under 20, a registration job that ignores its stop still counts as a failure at its time limit, so a registration
+    ends after 3 such failures whatever the stuck call does.
 
 ## Open
 
