@@ -64,6 +64,9 @@ decisions come first, then Claude's own calls, which the owner can overturn whil
     back in 15 s is stopped, counts as a failure and is retried, and 3 failures end the registration. A punch's reading
     and scoring, and a registration press's reading, stop after 5 s; a punch that runs out of time is treated like a
     press SourceAFIS couldn't read.
+21. **Registration's speed is accepted, and the work ships** (2026-12-17). After testing registration on the dev clock,
+    the owner accepted about 1.5 s a press at the 28-day default (17's measure) and approved the merge and the
+    production release.
 
 ## Claude's calls (proposed, not yet approved)
 
@@ -98,6 +101,13 @@ decisions come first, then Claude's own calls, which the owner can overturn whil
     gets the same 5 s limit; a press that runs out of time is dropped from the version, as an unreadable one is.
 18. Under 20, a registration job that ignores its stop still counts as a failure at its time limit, so a registration
     ends after 3 such failures whatever the stuck call does.
+19. Under 20, a job's time limit stops its call even after the registration has ended (its third failure, or Cancel);
+    only the counting stops, so a stuck call never outlives its limit.
+20. The clock drops its mirrored scan templates past 28 days hourly, not only when a registration starts, so an idle
+    or offline clock keeps none longer than the database does.
+21. An error in a scoring job outside the scoring itself (recording, delivering, failing) goes to the crash alert and
+    ends the registration once; a scorer's own error stays a counted, retried failure. A scoring session refuses fewer
+    threads than its failure limit, which would leave a retry no thread to run on.
 
 ## Open
 
