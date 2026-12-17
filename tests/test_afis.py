@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 # Third party imports
 import pytest
-from timeclock_afis import Cancel, Cancelled, Template
+from timeclock_afis import Cancel, Cancelled, Matcher, Template
 from timeclock_schema.enums import Finger, FingerprintMatcher, MatcherName, ScanResult
 
 # First party imports
@@ -175,6 +175,27 @@ def test_source_afis_scorer_stops_on_a_set_cancel() -> None:
   cancel.cancel()
   with pytest.raises(Cancelled):
     SourceAfisScorer().score(ScanImage(ridges("ridges-2a"), WIDTH, HEIGHT), GALLERY, cancel)
+
+
+def test_source_afis_scorer_hands_its_cancel_to_the_matcher_and_every_match(monkeypatch: pytest.MonkeyPatch) -> None:
+  # A set flag stops the reading first (above): this pins the punch's time limit reaching the calls after it.
+  given: list[tuple[str, bool]] = []
+  limit = Cancel()
+
+  class Spy:
+    def __init__(self, probe: Template, *, cancel: Cancel | None = None) -> None:
+      given.append(("Matcher", cancel is limit))
+      self.inner = Matcher(probe)
+
+    def match(self, candidate: Template, *, cancel: Cancel | None = None) -> float:
+      given.append(("match", cancel is limit))
+      return self.inner.match(candidate)
+
+  monkeypatch.setattr("timeclock_system.afis.Matcher", Spy)
+  templates = tuple(Template.from_image(ridges(n), WIDTH, HEIGHT, SCAN_DPI) for n in ("ridges-0a", "ridges-2a"))
+  gallery = [AfisGalleryPrint(A, 1, Finger.LEFT_INDEX, templates), AfisGalleryPrint(B, 2, Finger.RIGHT_THUMB, templates[:1])]
+  assert SourceAfisScorer().score(ScanImage(ridges("ridges-2a"), WIDTH, HEIGHT), gallery, limit) is not None
+  assert given == [("Matcher", True), ("match", True), ("match", True), ("match", True)]
 
 
 # -- time_limit -----------------------------------------------------------------------------------------------------

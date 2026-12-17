@@ -10,6 +10,7 @@ import logging
 import math
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -28,7 +29,7 @@ from timeclock_system.matching import FAILURE_LIMIT, JOB_DEADLINE_SECS, PressDat
 
 if TYPE_CHECKING:
   # Standard library imports
-  from collections.abc import Callable, Iterator, Sequence
+  from collections.abc import Callable, Generator, Iterator, Sequence
 
 FIXTURES = Path(__file__).parent / "fixtures" / "afis"
 WIDTH, HEIGHT = 384, 290
@@ -514,6 +515,48 @@ def test_a_press_whose_reading_runs_out_of_time_has_no_template(
   assert second.vs_prints[x.print_id][0] >= BAR  # the session goes on
   [warning] = [r for r in caplog.records if r.getMessage() == "Registration press 0 has no SourceAFIS template (Cancelled)"]
   assert (warning.levelno, warning.exc_info) == (logging.WARNING, None)
+
+
+def test_every_matcher_call_takes_its_time_limits_stop(start: Start, monkeypatch: pytest.MonkeyPatch) -> None:
+  # Each job's calls take the stop its run's deadline sets, and a press's Matcher the one its read limit sets: a call
+  # without it could hang past either. Every job kind runs: an earlier press, and a print and a scan that 0a resembles.
+  local = threading.local()
+  given: list[tuple[str, str, bool]] = []  # where, which call, whether it got the stop
+  real_score, real_limit = AfisScoringSession.__dict__["_score"], afis_scoring.time_limit
+
+  def score(job: Any, cancel: Cancel) -> object:
+    local.where, local.stop = job.kind, cancel
+    return real_score(job, cancel)
+
+  @contextmanager
+  def limit(seconds: float) -> Generator[Cancel]:
+    with real_limit(seconds) as cancel:
+      local.where, local.stop = "reading", cancel
+      yield cancel
+
+  class Spy:
+    def __init__(self, probe: Template, *, cancel: Cancel | None = None) -> None:
+      given.append((local.where, "Matcher", cancel is local.stop))
+      self.inner = Matcher(probe)
+
+    def match(self, candidate: Template, *, cancel: Cancel | None = None) -> float:
+      given.append((local.where, "match", cancel is local.stop))
+      return self.inner.match(candidate)
+
+  monkeypatch.setattr(AfisScoringSession, "_score", staticmethod(score))
+  monkeypatch.setattr(afis_scoring, "time_limit", limit)
+  monkeypatch.setattr(afis_scoring, "Matcher", Spy)
+  x = finger(2, "0b", "1a")
+  session, rec = start([x], [scan(x, "0b")])
+  session.add(0, b"p0", image("0a"))
+  session.add(1, b"p1", image("2a"))
+  rec.wait(lambda: len(rec.delivered) == 2)  # noqa: PLR2004
+  assert {(where, call) for where, call, _ in given} == {
+    ("reading", "Matcher"),
+    ("session", "match"),
+    *((kind, call) for kind in ("prints", "scans", "agreement") for call in ("Matcher", "match")),
+  }
+  assert all(got for *_, got in given)
 
 
 def test_close_stops_delivery(start: Start, monkeypatch: pytest.MonkeyPatch) -> None:
