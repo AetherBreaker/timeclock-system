@@ -355,6 +355,34 @@ def test_a_job_past_its_deadline_is_stopped_and_retried(
   assert records(caplog, FAILED) == []  # the stopped run's Cancelled is no second failure
 
 
+def test_a_job_past_its_deadline_is_stopped_after_close(
+  start: Start, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+  # Closing stops nothing, so a hung call's own deadline must still free its thread; uncounted, as the session is over.
+  running, returned, stopped = threading.Event(), threading.Event(), []
+
+  class Stuck:
+    """Every match is stuck until its stop, then raises as SourceAFIS does."""
+
+    def __init__(self, probe: Template, *, cancel: Cancel | None = None) -> None:
+      self.inner = Matcher(probe, cancel=cancel)
+
+    def match(self, candidate: Template, *, cancel: Cancel | None = None) -> float:
+      running.set()
+      stopped.append(stall(cancel))
+      returned.set()
+      raise Cancelled
+
+  monkeypatch.setattr(afis_scoring, "Matcher", Stuck)
+  session, rec = start([finger(2, "0b")], deadline=LIMIT)
+  session.add(0, b"p0", image("0a"))
+  assert running.wait(WAIT)
+  session.close()
+  assert returned.wait(2 * WAIT)
+  assert stopped == [True]
+  assert (rec.delivered, rec.failed, records(caplog, STOPPED)) == ([], 0, [])
+
+
 def test_a_job_ignoring_its_stop_still_ends_the_registration(
   start: Start, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
