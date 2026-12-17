@@ -278,6 +278,11 @@ screens.
 them), documented in the stub. Extraction and matching don't change, so parity with Java holds. It ships as a minor
 release on SFTPyPI.
 
+**0.4.0 (D20):** a stop flag, `Cancel`, that `Template.from_image`, `Matcher(...)` and `Matcher.match` take as an
+optional `cancel=`. Each checks it inside every loop whose end depends on its data, and raises `Cancelled` once it is
+set. Templates and scores don't change. It exists only so the clock's time limits can stop a stuck call: Python can't
+stop a thread inside Rust.
+
 ## 8. Clock (timeclock-system)
 
 - **Dependencies:** timeclock-afis 0.3.0 or later, and the timeclock-schema release with §5 and §6.
@@ -297,6 +302,9 @@ release on SFTPyPI.
   ones.
 - **Log:** each press's log line keeps today's shape, with SourceAFIS measures and the best print and scan scores
   against others. No biometric data goes in it.
+- **Hang guard (D20):** a registration scoring job past 15 s is stopped, counts as a failure and is retried, as the old
+  matcher's are; 3 failures end the registration. A punch's reading and scoring, a registration press's reading and the
+  save's reading of presses each stop after 5 s: a punch then has no SourceAFIS answer, and a press has no template.
 
 ## 9. Backend (timeclock-backend)
 
@@ -385,6 +393,9 @@ On `timeclock_test`:
     reads it.
 16. The scan window is `afis_resemblance_days`, default 28. 0 turns the scan check off. It applies on the clock and in
     refinement alike.
+17. The registration save's reading of presses gets D20's 5 s limit too; a press that runs out of time is dropped from
+    the version.
+18. A registration job that ignores its stop still counts as a failure at its time limit.
 
 ## 14. Release order
 
@@ -395,7 +406,8 @@ On `timeclock_test`:
    refinement by hand for one named finger.
 4. **Clock release** to the dev clock. Time a press's scoring first, then **stop and send the owner the measure**
    (D17). The rest of §11 and everything after it wait for the owner's word.
-5. **Production clocks** by release-and-pin.
-6. **Later:** the migration that drops `afis_refine_weekly`, once every clock runs step 5's version.
+5. **timeclock-afis 0.4.0** (D20), then the clock's hang guard on the same branch, on the dev clock first.
+6. **Production clocks** by release-and-pin.
+7. **Later:** the migration that drops `afis_refine_weekly`, once every clock runs step 6's version.
 
-Between steps 3 and 5, the production clocks keep today's bozorth3 registration, and the table fills ahead of them.
+Between steps 3 and 6, the production clocks keep today's bozorth3 registration, and the table fills ahead of them.
