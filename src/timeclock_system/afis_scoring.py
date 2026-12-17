@@ -89,7 +89,8 @@ class AfisScoringSession:
   A failed job is retried. A run of a job not back within `deadline` is stopped through its `Cancel`, counted as a
   failure and retried (D20, the old matcher's rule without its grace): a stuck call keeps its pool thread, so with no
   fewer `threads` than `failure_limit` each retry finds one, and a registration whose calls ignore their stop still ends.
-  A press's reading stops after `read_limit`. `close` stops no running call: the limits are a hang guard only.
+  A press's reading stops after `read_limit`. `close` stops no running call, as the limits are a hang guard only; a run's
+  deadline still stops it after `close`, uncounted.
   """
 
   def __init__(
@@ -220,12 +221,15 @@ class AfisScoringSession:
       self._count_failure(job)
 
   def _on_deadline(self, job: _Job, run: _Run) -> None:
-    # The run's timer thread, so an error here reaches threading.excepthook. `ScoringSession._on_deadline`'s rule.
+    # The run's timer thread, so an error here reaches threading.excepthook. `ScoringSession._on_deadline`'s rule. A run is
+    # stopped even in a closed session, since closing stops nothing: else a hung call would hold its thread until restart.
     with self._lock:
-      if self._closed or run.settled:
+      if run.settled:
         return
       run.settled = True
       run.cancel.cancel()
+      if self._closed:
+        return  # the session is over: nothing to count or retry
       LOGGER.warning("Registration SourceAFIS scoring: a %s job ran past %g s and was stopped", job.kind, self._deadline)
       self._count_failure(job)
 
